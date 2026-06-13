@@ -1,0 +1,86 @@
+package bus
+
+import (
+	"bas-supervisor/internal/model"
+	"sync"
+)
+
+// Event is published whenever a point value changes.
+type Event struct {
+	Path  string
+	Value model.Value
+}
+
+// HandlerFunc is a callback invoked on the subscriber's goroutine.
+type HandlerFunc func(Event)
+
+type subscription struct {
+	ch chan Event
+}
+
+// Bus is a thread-safe pub/sub event bus keyed by point path.
+// Publishers call Publish; consumers either Subscribe (channel-based)
+// or use a background goroutine started with Listen.
+type Bus struct {
+	mu   sync.RWMutex
+	subs map[string][]*subscription
+}
+
+func New() *Bus {
+	return &Bus{subs: make(map[string][]*subscription)}
+}
+
+// Publish sends a value-change event to all subscribers of path.
+// Slow subscribers are dropped (non-blocking send).
+func (b *Bus) Publish(path string, v model.Value) {
+	e := Event{Path: path, Value: v}
+
+	b.mu.RLock()
+	subs := b.subs[path]
+	b.mu.RUnlock()
+
+	for _, s := range subs {
+		select {
+		case s.ch <- e:
+		default:
+			// subscriber too slow — drop rather than block the publisher
+		}
+	}
+}
+
+// Subscribe returns a channel that receives events for path and an
+// unsubscribe func that must be called when the consumer is done.
+func (b *Bus) Subscribe(path string) (<-chan Event, func()) {
+	s := &subscription{ch: make(chan Event, 64)}
+
+	b.mu.Lock()
+	b.subs[path] = append(b.subs[path], s)
+	b.mu.Unlock()
+
+	unsub := func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		list := b.subs[path]
+		for i, sub := range list {
+			if sub == s {
+				b.subs[path] = append(list[:i], list[i+1:]...)
+				close(s.ch)
+				return
+			}
+		}
+	}
+
+	return s.ch, unsub
+}
+
+// SubscribeAll returns a channel that receives events for every path.
+// Useful for the historian and WebSocket hub.
+func (b *Bus) SubscribeAll() (<-chan Event, func()) {
+	return b.Subscribe("*")
+}
+
+// PublishAll is called by any publisher that wants to also notify wildcard subscribers.
+func (b *Bus) PublishAll(path string, v model.Value) {
+	b.Publish(path, v)
+	b.Publish("*", v)
+}
