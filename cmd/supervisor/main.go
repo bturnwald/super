@@ -179,7 +179,11 @@ func loadFromStore(eng *engine.Engine, st *store.Store, projectFile string) erro
 		return seedFromProjectFile(eng, st, projectFile)
 	}
 
-	p := &engine.Project{Name: "BAS Supervisor"}
+	// Project name defaults to "" (triggers setup wizard on first run).
+	p := &engine.Project{}
+	if name, ok := st.GetMeta("project_name"); ok {
+		p.Name = name
+	}
 	for _, n := range networks {
 		p.Networks = append(p.Networks, n)
 	}
@@ -214,6 +218,10 @@ func seedFromProjectFile(eng *engine.Engine, st *store.Store, path string) error
 		return err
 	}
 	eng.Load(project)
+
+	if project.Name != "" {
+		_ = st.SetMeta("project_name", project.Name)
+	}
 
 	for _, n := range project.Networks {
 		if err := st.SaveNetwork(n); err != nil {

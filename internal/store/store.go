@@ -64,6 +64,11 @@ CREATE TABLE IF NOT EXISTS point_values (
     path       TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
+);
 `
 
 	historySchema = `
@@ -101,6 +106,11 @@ func Open(dataDir string) (*Store, error) {
 	cfgDB, err := openDB(filepath.Join(dataDir, "config.db"), configPragmas+configSchema)
 	if err != nil {
 		return nil, fmt.Errorf("store: open config db: %w", err)
+	}
+
+	// Add id column to existing tables (no-op if already present).
+	for _, tbl := range []string{"networks", "devices", "points"} {
+		_, _ = cfgDB.Exec(`ALTER TABLE ` + tbl + ` ADD COLUMN id TEXT NOT NULL DEFAULT ''`)
 	}
 
 	histDB, err := openDB(filepath.Join(dataDir, "history.db"), historyPragmas+historySchema)

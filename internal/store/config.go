@@ -16,15 +16,15 @@ func (s *Store) SaveNetwork(n *model.Network) error {
 		return fmt.Errorf("store: marshal network props: %w", err)
 	}
 	_, err = s.config.ExecContext(context.Background(),
-		`INSERT OR REPLACE INTO networks(path, name, desc, protocol, props) VALUES(?,?,?,?,?)`,
-		n.Path, n.Name, n.Desc, n.Protocol, string(props),
+		`INSERT OR REPLACE INTO networks(id, path, name, desc, protocol, props) VALUES(?,?,?,?,?,?)`,
+		n.ID, n.Path, n.Name, n.Desc, n.Protocol, string(props),
 	)
 	return err
 }
 
 func (s *Store) LoadNetworks() ([]*model.Network, error) {
 	rows, err := s.config.QueryContext(context.Background(),
-		`SELECT path, name, desc, protocol, props FROM networks`)
+		`SELECT id, path, name, desc, protocol, props FROM networks`)
 	if err != nil {
 		return nil, err
 	}
@@ -34,7 +34,7 @@ func (s *Store) LoadNetworks() ([]*model.Network, error) {
 	for rows.Next() {
 		var propsJSON string
 		n := &model.Network{}
-		if err := rows.Scan(&n.Path, &n.Name, &n.Desc, &n.Protocol, &propsJSON); err != nil {
+		if err := rows.Scan(&n.ID, &n.Path, &n.Name, &n.Desc, &n.Protocol, &propsJSON); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(propsJSON), &n.Props); err != nil {
@@ -59,15 +59,15 @@ func (s *Store) SaveDevice(d *model.Device) error {
 		return fmt.Errorf("store: marshal device props: %w", err)
 	}
 	_, err = s.config.ExecContext(context.Background(),
-		`INSERT OR REPLACE INTO devices(path, name, desc, network_path, props) VALUES(?,?,?,?,?)`,
-		d.Path, d.Name, d.Desc, d.NetworkPath, string(props),
+		`INSERT OR REPLACE INTO devices(id, path, name, desc, network_path, props) VALUES(?,?,?,?,?,?)`,
+		d.ID, d.Path, d.Name, d.Desc, d.NetworkPath, string(props),
 	)
 	return err
 }
 
 func (s *Store) LoadDevices() ([]*model.Device, error) {
 	rows, err := s.config.QueryContext(context.Background(),
-		`SELECT path, name, desc, network_path, props FROM devices`)
+		`SELECT id, path, name, desc, network_path, props FROM devices`)
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +77,7 @@ func (s *Store) LoadDevices() ([]*model.Device, error) {
 	for rows.Next() {
 		var propsJSON string
 		d := &model.Device{}
-		if err := rows.Scan(&d.Path, &d.Name, &d.Desc, &d.NetworkPath, &propsJSON); err != nil {
+		if err := rows.Scan(&d.ID, &d.Path, &d.Name, &d.Desc, &d.NetworkPath, &propsJSON); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(propsJSON), &d.Props); err != nil {
@@ -106,9 +106,9 @@ func (s *Store) SavePoint(p *model.Point) error {
 		return fmt.Errorf("store: marshal point enum_set: %w", err)
 	}
 	_, err = s.config.ExecContext(context.Background(),
-		`INSERT OR REPLACE INTO points(path, name, desc, device_path, value_type, direction, units, enum_set, scan_rate, props)
-		 VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		p.Path, p.Name, p.Desc, p.DevicePath,
+		`INSERT OR REPLACE INTO points(id, path, name, desc, device_path, value_type, direction, units, enum_set, scan_rate, props)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		p.ID, p.Path, p.Name, p.Desc, p.DevicePath,
 		string(p.ValueType), string(p.Direction),
 		p.Units, string(enumSet),
 		p.ScanRate.Milliseconds(),
@@ -119,7 +119,7 @@ func (s *Store) SavePoint(p *model.Point) error {
 
 func (s *Store) LoadPoints() ([]*model.Point, error) {
 	rows, err := s.config.QueryContext(context.Background(),
-		`SELECT path, name, desc, device_path, value_type, direction, units, enum_set, scan_rate, props FROM points`)
+		`SELECT id, path, name, desc, device_path, value_type, direction, units, enum_set, scan_rate, props FROM points`)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +132,7 @@ func (s *Store) LoadPoints() ([]*model.Point, error) {
 		p := &model.Point{}
 		var vt, dir string
 		if err := rows.Scan(
-			&p.Path, &p.Name, &p.Desc, &p.DevicePath,
+			&p.ID, &p.Path, &p.Name, &p.Desc, &p.DevicePath,
 			&vt, &dir, &p.Units, &enumSetJSON, &scanRateMs, &propsJSON,
 		); err != nil {
 			return nil, err
@@ -244,4 +244,44 @@ type SheetRow struct {
 	ID      string
 	Name    string
 	Payload string
+}
+
+// ---- Meta ----
+
+// GetMeta retrieves a metadata value by key. Returns ("", false) if not found.
+func (s *Store) GetMeta(key string) (string, bool) {
+	var value string
+	err := s.config.QueryRowContext(context.Background(),
+		`SELECT value FROM meta WHERE key=?`, key).Scan(&value)
+	if err != nil {
+		return "", false
+	}
+	return value, true
+}
+
+// SetMeta persists a metadata key-value pair.
+func (s *Store) SetMeta(key, value string) error {
+	_, err := s.config.ExecContext(context.Background(),
+		`INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)`, key, value)
+	return err
+}
+
+// ClearAll deletes all project data (networks, devices, points, sheets, point_values).
+// The meta table (project name etc.) is preserved.
+func (s *Store) ClearAll() error {
+	ctx := context.Background()
+	for _, tbl := range []string{"networks", "devices", "points", "sheets", "point_values"} {
+		if _, err := s.config.ExecContext(ctx, `DELETE FROM `+tbl); err != nil {
+			return fmt.Errorf("store: clear %s: %w", tbl, err)
+		}
+	}
+	return nil
+}
+
+// ClearHistory deletes all time-series history data.
+func (s *Store) ClearHistory() error {
+	if _, err := s.history.ExecContext(context.Background(), `DELETE FROM history`); err != nil {
+		return fmt.Errorf("store: clear history: %w", err)
+	}
+	return nil
 }

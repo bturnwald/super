@@ -13,6 +13,9 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+// netPrefix is the fixed path prefix for all network paths.
+const netPrefix = "/net"
+
 // ---- JSON helpers ----
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -33,6 +36,7 @@ func pathParam(r *http.Request) string {
 // ---- Response types ----
 
 type networkResponse struct {
+	ID          string         `json:"id"`
 	Path        string         `json:"path"`
 	Name        string         `json:"name"`
 	Desc        string         `json:"desc,omitempty"`
@@ -42,6 +46,7 @@ type networkResponse struct {
 }
 
 type deviceResponse struct {
+	ID          string          `json:"id"`
 	Path        string          `json:"path"`
 	Name        string          `json:"name"`
 	Desc        string          `json:"desc,omitempty"`
@@ -53,6 +58,7 @@ type deviceResponse struct {
 }
 
 type pointResponse struct {
+	ID         string         `json:"id"`
 	Path       string         `json:"path"`
 	Name       string         `json:"name"`
 	Desc       string         `json:"desc,omitempty"`
@@ -86,17 +92,54 @@ func makeHealth() http.HandlerFunc {
 
 func makeGetProject(eng *engine.Engine) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		reg := eng.Registry()
-		var pointCount int
-		for _, dev := range reg.AllDevices() {
-			pointCount += reg.PointCount(dev.Path)
+		writeJSON(w, http.StatusOK, buildProjectResponse(eng))
+	}
+}
+
+func makeUpdateProject(eng *engine.Engine, st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Name string `json:"name"`
 		}
-		writeJSON(w, http.StatusOK, projectResponse{
-			Name:         eng.ProjectName(),
-			NetworkCount: len(reg.AllNetworks()),
-			DeviceCount:  len(reg.AllDevices()),
-			PointCount:   pointCount,
-		})
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		if body.Name == "" {
+			writeError(w, http.StatusBadRequest, "name is required")
+			return
+		}
+		eng.SetProjectName(body.Name)
+		if st != nil {
+			_ = st.SetMeta("project_name", body.Name)
+		}
+		writeJSON(w, http.StatusOK, buildProjectResponse(eng))
+	}
+}
+
+func makeResetProject(eng *engine.Engine, st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		name := eng.ProjectName()
+		eng.Reset(name)
+		if st != nil {
+			_ = st.ClearAll()
+			_ = st.ClearHistory()
+		}
+		writeJSON(w, http.StatusOK, buildProjectResponse(eng))
+	}
+}
+
+func buildProjectResponse(eng *engine.Engine) projectResponse {
+	reg := eng.Registry()
+	var pointCount int
+	for _, dev := range reg.AllDevices() {
+		pointCount += reg.PointCount(dev.Path)
+	}
+	return projectResponse{
+		Name:         eng.ProjectName(),
+		NetworkCount: len(reg.AllNetworks()),
+		DeviceCount:  len(reg.AllDevices()),
+		PointCount:   pointCount,
 	}
 }
 
@@ -128,7 +171,6 @@ func makeGetNetwork(eng *engine.Engine) http.HandlerFunc {
 func makeAddNetwork(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Path     string         `json:"path"`
 			Name     string         `json:"name"`
 			Desc     string         `json:"desc"`
 			Protocol string         `json:"protocol"`
@@ -138,12 +180,13 @@ func makeAddNetwork(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "invalid request body")
 			return
 		}
-		if body.Path == "" || body.Protocol == "" {
-			writeError(w, http.StatusBadRequest, "path and protocol are required")
+		if body.Protocol == "" {
+			writeError(w, http.StatusBadRequest, "protocol is required")
 			return
 		}
+		id := model.NewID()
 		n := &model.Network{
-			Node:     model.Node{Path: body.Path, Name: body.Name, Desc: body.Desc, Props: body.Props},
+			Node:     model.Node{ID: id, Path: netPrefix + "/" + id, Name: body.Name, Desc: body.Desc, Props: body.Props},
 			Protocol: body.Protocol,
 		}
 		if n.Props == nil {
@@ -237,7 +280,6 @@ func makeGetDevice(eng *engine.Engine) http.HandlerFunc {
 func makeAddDevice(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Path        string         `json:"path"`
 			Name        string         `json:"name"`
 			Desc        string         `json:"desc"`
 			NetworkPath string         `json:"network_path"`
@@ -247,12 +289,13 @@ func makeAddDevice(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "invalid request body")
 			return
 		}
-		if body.Path == "" || body.NetworkPath == "" {
-			writeError(w, http.StatusBadRequest, "path and network_path are required")
+		if body.NetworkPath == "" {
+			writeError(w, http.StatusBadRequest, "network_path is required")
 			return
 		}
+		id := model.NewID()
 		dev := &model.Device{
-			Node:        model.Node{Path: body.Path, Name: body.Name, Desc: body.Desc, Props: body.Props},
+			Node:        model.Node{ID: id, Path: body.NetworkPath + "/" + id, Name: body.Name, Desc: body.Desc, Props: body.Props},
 			NetworkPath: body.NetworkPath,
 		}
 		if dev.Props == nil {
@@ -284,6 +327,17 @@ func makeRemoveDevice(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 }
 
 // ---- Point handlers ----
+
+func makeListPoints(eng *engine.Engine) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		points := eng.Registry().AllPoints()
+		resp := make([]pointResponse, 0, len(points))
+		for _, p := range points {
+			resp = append(resp, toPointResponse(p))
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}
+}
 
 func makeGetPoint(eng *engine.Engine) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -413,7 +467,6 @@ func makeAddPoint(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			return
 		}
 		var body struct {
-			Path       string         `json:"path"`
 			Name       string         `json:"name"`
 			Desc       string         `json:"desc"`
 			ValueType  string         `json:"value_type"`
@@ -427,12 +480,9 @@ func makeAddPoint(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "invalid request body")
 			return
 		}
-		if body.Path == "" {
-			writeError(w, http.StatusBadRequest, "point path is required")
-			return
-		}
+		id := model.NewID()
 		pt := &model.Point{
-			Node:       model.Node{Path: body.Path, Name: body.Name, Desc: body.Desc, Props: body.Props},
+			Node:       model.Node{ID: id, Path: devicePath + "/" + id, Name: body.Name, Desc: body.Desc, Props: body.Props},
 			DevicePath: devicePath,
 			ValueType:  model.ValueType(body.ValueType),
 			Direction:  model.Direction(body.Direction),
@@ -699,6 +749,7 @@ func makeGetHistory(st *store.Store) http.HandlerFunc {
 
 func toNetworkResponse(n *model.Network, reg *engine.Registry) networkResponse {
 	return networkResponse{
+		ID:          n.ID,
 		Path:        n.Path,
 		Name:        n.Name,
 		Desc:        n.Desc,
@@ -711,6 +762,7 @@ func toNetworkResponse(n *model.Network, reg *engine.Registry) networkResponse {
 func toDeviceResponse(d *model.Device, reg *engine.Registry, includePoints bool) deviceResponse {
 	host, _ := d.Props["host"].(string)
 	resp := deviceResponse{
+		ID:          d.ID,
 		Path:        d.Path,
 		Name:        d.Name,
 		Desc:        d.Desc,
@@ -731,6 +783,7 @@ func toDeviceResponse(d *model.Device, reg *engine.Registry, includePoints bool)
 
 func toPointResponse(p *model.Point) pointResponse {
 	return pointResponse{
+		ID:         p.ID,
 		Path:       p.Path,
 		Name:       p.Name,
 		Desc:       p.Desc,

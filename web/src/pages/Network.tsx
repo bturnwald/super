@@ -1,13 +1,13 @@
-import React, { useState, useMemo } from 'react'
+import React, { useState, useMemo, useEffect, useRef } from 'react'
 import {
   Activity, Plus, Trash2, Search, Loader2, AlertCircle,
-  ChevronRight, Server, RefreshCw, X, Check, Network as NetworkIcon, Pencil,
+  ChevronRight, ChevronDown, Server, RefreshCw, X, Check, Network as NetworkIcon, Pencil,
 } from 'lucide-react'
 import {
   useNetworks, useAddNetwork, useUpdateNetwork, useRemoveNetwork,
   useDevices, useDevice, useDiscover, useBrowseObjects,
   useAddDevice, useRemoveDevice, useAddPoint, useRemovePoint, useWritePoint,
-  usePriorityArray, useOverridePoint, useReleasePoint,
+  usePriorityArray, useOverridePoint, useReleasePoint, usePoints,
   objectTypeName, inferPointMeta,
   type Network, type DeviceSummary, type DiscoveredDevice, type DiscoveredObject,
   type AddDevicePayload, type AddPointPayload,
@@ -57,17 +57,10 @@ const PROTOCOLS = [
 
 function AddNetworkModal({ onClose }: AddNetworkModalProps) {
   const [protocol, setProtocol] = useState('bacnet-ip')
-  const [path, setPath] = useState('/net/bacnet-1')
   const [name, setName] = useState('')
   const [port, setPort] = useState('47808')
   const [bbmd, setBbmd] = useState('')
   const { mutate, isPending, error } = useAddNetwork()
-
-  function handleProtocolChange(p: string) {
-    setProtocol(p)
-    if (p === 'virtual') setPath('/net/virtual')
-    else setPath('/net/bacnet-1')
-  }
 
   function submit(e: React.FormEvent) {
     e.preventDefault()
@@ -77,7 +70,7 @@ function AddNetworkModal({ onClose }: AddNetworkModalProps) {
       if (bbmd.trim()) props.bbmd = bbmd.trim()
     }
     mutate(
-      { path: path.trim(), name: name.trim() || path.trim(), protocol, props },
+      { name: name.trim(), protocol, props },
       { onSuccess: onClose },
     )
   }
@@ -99,7 +92,7 @@ function AddNetworkModal({ onClose }: AddNetworkModalProps) {
                   key={p.id}
                   type="button"
                   disabled={!p.available}
-                  onClick={() => handleProtocolChange(p.id)}
+                  onClick={() => setProtocol(p.id)}
                   className={`text-xs px-3 py-1.5 rounded-md border transition-colors ${
                     protocol === p.id
                       ? 'bg-blue-600 text-white border-blue-600'
@@ -116,19 +109,11 @@ function AddNetworkModal({ onClose }: AddNetworkModalProps) {
           </div>
 
           <label className="block">
-            <span className="text-xs text-gray-500">Path</span>
-            <input
-              className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300"
-              value={path} onChange={e => setPath(e.target.value)} required
-              placeholder="/net/bacnet-1"
-            />
-          </label>
-
-          <label className="block">
             <span className="text-xs text-gray-500">Name</span>
             <input
+              autoFocus
               className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300"
-              value={name} onChange={e => setName(e.target.value)}
+              value={name} onChange={e => setName(e.target.value)} required
               placeholder={protocol === 'virtual' ? 'Virtual Points' : 'Main Floor BACnet'}
             />
           </label>
@@ -412,14 +397,12 @@ interface AddVirtualDeviceModalProps {
 }
 
 function AddVirtualDeviceModal({ networkPath, onClose }: AddVirtualDeviceModalProps) {
-  const [path, setPath] = useState(`${networkPath}/points`)
   const [name, setName] = useState('Virtual Points')
   const { mutate, isPending, error } = useAddDevice()
 
   function submit(e: React.FormEvent) {
     e.preventDefault()
     const payload: AddDevicePayload = {
-      path: path.trim(),
       name: name.trim(),
       network_path: networkPath,
       props: {},
@@ -437,15 +420,9 @@ function AddVirtualDeviceModal({ networkPath, onClose }: AddVirtualDeviceModalPr
         <div className="px-5 py-4 space-y-3">
           <p className="text-xs text-gray-400">A virtual device is a container for virtual points. You can create multiple to organise points by function.</p>
           <label className="block">
-            <span className="text-xs text-gray-500">Path</span>
-            <input
-              className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300"
-              value={path} onChange={e => setPath(e.target.value)} required placeholder={`${networkPath}/setpoints`}
-            />
-          </label>
-          <label className="block">
             <span className="text-xs text-gray-500">Name</span>
             <input
+              autoFocus
               className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300"
               value={name} onChange={e => setName(e.target.value)} required placeholder="Setpoints"
             />
@@ -473,8 +450,6 @@ interface AddDeviceFormProps {
 }
 
 function AddDeviceForm({ discovered, networkPath, onClose }: AddDeviceFormProps) {
-  const slug = networkPath.replace(/\//g, '_').replace(/^_/, '')
-  const [path, setPath] = useState(`${networkPath}/dev${discovered.device_instance}`)
   const [name, setName] = useState(`Device ${discovered.device_instance}`)
   const { mutate, isPending, error } = useAddDevice()
 
@@ -489,16 +464,12 @@ function AddDeviceForm({ discovered, networkPath, onClose }: AddDeviceFormProps)
     if (discovered.bacnet_network) props.bacnet_network = discovered.bacnet_network
     if (discovered.bacnet_mac) props.bacnet_mac = discovered.bacnet_mac
     const payload: AddDevicePayload = {
-      path: path.trim(),
       name: name.trim(),
       network_path: networkPath,
       props,
     }
     mutate(payload, { onSuccess: onClose })
   }
-
-  // suppress unused variable warning
-  void slug
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
@@ -522,19 +493,9 @@ function AddDeviceForm({ discovered, networkPath, onClose }: AddDeviceFormProps)
           </div>
 
           <label className="block">
-            <span className="text-xs text-gray-500">Path</span>
+            <span className="text-xs text-gray-500">Display Name</span>
             <input
-              className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300"
-              value={path}
-              onChange={e => setPath(e.target.value)}
-              required
-              placeholder="/net/bacnet-1/ahu1"
-            />
-          </label>
-
-          <label className="block">
-            <span className="text-xs text-gray-500">Name</span>
-            <input
+              autoFocus
               className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300"
               value={name}
               onChange={e => setName(e.target.value)}
@@ -629,7 +590,6 @@ function AddPointModal({ devicePath, isVirtual = false, onClose }: AddPointModal
       : parseInt(scanRate, 10)
 
     const payload: AddPointPayload = {
-      path: `${devicePath}/${name.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`,
       name,
       value_type: valueType,
       direction: effectiveDirection,
@@ -961,9 +921,15 @@ function NetworkConfig({ path }: NetworkConfigProps) {
                   />
                 </label>
               </div>
-              <div className="px-4 py-3">
-                <span className="text-xs text-gray-500">Path</span>
-                <p className="mt-1 text-sm font-mono text-gray-400">{net.path}</p>
+              <div className="px-4 py-3 grid grid-cols-2 gap-4">
+                <div>
+                  <span className="text-xs text-gray-500">ID</span>
+                  <p className="mt-1 text-xs font-mono text-gray-400 break-all">{net.id}</p>
+                </div>
+                <div>
+                  <span className="text-xs text-gray-500">Path</span>
+                  <p className="mt-1 text-xs font-mono text-gray-400 break-all">{net.path}</p>
+                </div>
               </div>
             </div>
           </section>
@@ -1137,171 +1103,334 @@ function NetworkConfig({ path }: NetworkConfigProps) {
   )
 }
 
-// ---- Network List Panel ----
+// ---- Selection type ----
 
-interface NetworkListProps {
-  selectedPath: string | null
-  onSelect: (path: string) => void
-  onAdd: () => void
+type Selection =
+  | { kind: 'network'; path: string }
+  | { kind: 'device'; path: string }
+  | null
+
+// ---- Sidebar Tree ----
+
+interface SidebarTreeProps {
+  selection: Selection
+  onSelectNetwork: (path: string) => void
+  onSelectDevice: (path: string) => void
+  onAddNetwork: () => void
+  onDiscover: (networkPath: string) => void
+  onAddVirtual: (networkPath: string) => void
 }
 
-function NetworkList({ selectedPath, onSelect, onAdd }: NetworkListProps) {
-  const { data: networks, isLoading, error } = useNetworks()
+function SidebarTree({
+  selection,
+  onSelectNetwork,
+  onSelectDevice,
+  onAddNetwork,
+  onDiscover,
+  onAddVirtual,
+}: SidebarTreeProps) {
+  const { data: networks, isLoading: netLoading, error: netError } = useNetworks()
+  const { data: allDevices } = useDevices()
   const { mutate: removeNetwork } = useRemoveNetwork()
+  const { mutate: removeDevice } = useRemoveDevice()
+
+  const selectedNetPath = selection?.kind === 'network' ? selection.path : null
+  const selectedDevPath = selection?.kind === 'device' ? selection.path : null
+
+  const selectedDevNet = useMemo(() => {
+    if (!selectedDevPath || !allDevices) return null
+    return allDevices.find(d => d.path === selectedDevPath)?.network_path ?? null
+  }, [selectedDevPath, allDevices])
+
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
+
+  useEffect(() => {
+    if (selectedNetPath) setExpanded(prev => new Set([...prev, selectedNetPath]))
+  }, [selectedNetPath])
+
+  useEffect(() => {
+    if (selectedDevNet) setExpanded(prev => new Set([...prev, selectedDevNet]))
+  }, [selectedDevNet])
+
+  function toggleExpand(netPath: string, e: React.MouseEvent) {
+    e.stopPropagation()
+    setExpanded(prev => {
+      const next = new Set(prev)
+      if (next.has(netPath)) next.delete(netPath)
+      else next.add(netPath)
+      return next
+    })
+  }
 
   return (
-    <aside className="w-52 flex-shrink-0 border-r border-gray-200 flex flex-col bg-white">
+    <aside className="w-60 flex-shrink-0 border-r border-gray-200 flex flex-col bg-white">
       <div className="flex items-center justify-between px-4 py-3 border-b border-gray-100">
         <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider">Networks</span>
         <button
-          onClick={onAdd}
-          className="flex items-center gap-1 text-xs text-blue-600 hover:text-blue-800 px-2 py-1 rounded hover:bg-blue-50 transition-colors"
-          title="Add Network"
+          onClick={onAddNetwork}
+          className="p-1 text-blue-600 hover:text-blue-800 hover:bg-blue-50 rounded transition-colors"
+          title="Add network"
         >
-          <Plus size={11} />
+          <Plus size={12} />
         </button>
       </div>
 
       <div className="flex-1 overflow-y-auto">
-        {isLoading && (
+        {netLoading && (
           <div className="flex items-center gap-2 text-gray-400 text-xs px-4 py-3">
             <Loader2 size={12} className="animate-spin" /> Loading…
           </div>
         )}
-        {error && (
+        {netError && (
           <div className="flex items-center gap-2 text-red-400 text-xs px-4 py-3">
-            <AlertCircle size={12} /> {error.message}
+            <AlertCircle size={12} /> {netError.message}
           </div>
         )}
         {networks && networks.length === 0 && (
           <div className="flex flex-col items-center justify-center py-10 text-gray-400 px-4 text-center">
             <NetworkIcon size={22} className="mb-2 opacity-40" />
-            <p className="text-xs">No networks</p>
+            <p className="text-xs">No networks yet</p>
             <p className="text-xs mt-1 opacity-70">Click + to add one</p>
           </div>
         )}
 
-        {networks?.map((net: Network) => (
-          <div
-            key={net.path}
-            onClick={() => onSelect(net.path)}
-            className={`group flex items-start gap-2 px-4 py-3 cursor-pointer border-b border-gray-50 transition-colors ${
-              selectedPath === net.path
-                ? 'bg-blue-50 border-l-2 border-l-blue-400'
-                : 'hover:bg-gray-50'
-            }`}
-          >
-            <NetworkIcon size={12} className={`mt-0.5 flex-shrink-0 ${selectedPath === net.path ? 'text-blue-500' : 'text-gray-400'}`} />
-            <div className="flex-1 min-w-0">
-              <p className="text-xs font-medium text-gray-800 truncate">{net.name || net.path}</p>
-              <p className="text-[10px] text-blue-500 font-medium mt-0.5">{protocolBadge(net.protocol)}</p>
-              <p className="text-[10px] text-gray-400 mt-0.5">{net.device_count} device{net.device_count !== 1 ? 's' : ''}</p>
+        {networks?.map(net => {
+          const isNetSelected = selection?.kind === 'network' && selection.path === net.path
+          const isExpanded = expanded.has(net.path)
+          const isVirtual = net.protocol === 'virtual'
+          const netDevices = (allDevices ?? []).filter(d => d.network_path === net.path)
+
+          return (
+            <div key={net.path}>
+              <div
+                className={`group flex items-center gap-1.5 px-2 py-2 cursor-pointer transition-colors ${
+                  isNetSelected ? 'bg-blue-50' : 'hover:bg-gray-50'
+                }`}
+                onClick={() => onSelectNetwork(net.path)}
+              >
+                <button
+                  onClick={e => toggleExpand(net.path, e)}
+                  className="flex-shrink-0 p-0.5 text-gray-400 hover:text-gray-600 rounded transition-colors"
+                >
+                  {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                </button>
+
+                <NetworkIcon size={12} className={`flex-shrink-0 ${isNetSelected ? 'text-blue-500' : 'text-gray-400'}`} />
+
+                <div className="flex-1 min-w-0">
+                  <p className="text-xs font-medium text-gray-800 truncate">{net.name || net.path}</p>
+                  <p className="text-[10px] text-gray-400 mt-0.5">
+                    <span className={isVirtual ? 'text-purple-500 font-medium' : 'text-blue-500 font-medium'}>
+                      {protocolBadge(net.protocol)}
+                    </span>
+                    {' · '}{net.device_count} device{net.device_count !== 1 ? 's' : ''}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0">
+                  {isVirtual ? (
+                    <button
+                      onClick={e => { e.stopPropagation(); onAddVirtual(net.path) }}
+                      className="p-1 text-purple-500 hover:text-purple-700 hover:bg-purple-50 rounded transition-colors"
+                      title="Add virtual device"
+                    >
+                      <Plus size={11} />
+                    </button>
+                  ) : (
+                    <button
+                      onClick={e => { e.stopPropagation(); onDiscover(net.path) }}
+                      className="p-1 text-blue-500 hover:text-blue-700 hover:bg-blue-50 rounded transition-colors"
+                      title="Discover devices"
+                    >
+                      <Search size={11} />
+                    </button>
+                  )}
+                  <button
+                    onClick={e => {
+                      e.stopPropagation()
+                      if (confirm(`Remove network ${net.name || net.path}?`)) removeNetwork(net.path)
+                    }}
+                    className="p-1 text-red-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors"
+                    title="Remove network"
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                </div>
+              </div>
+
+              {isExpanded && (
+                <div className="ml-5 border-l border-gray-100">
+                  {netDevices.length === 0 ? (
+                    <p className="px-3 py-1.5 text-[10px] text-gray-400 italic">
+                      {isVirtual ? 'No devices' : 'No devices — click 🔍 to scan'}
+                    </p>
+                  ) : netDevices.map(dev => {
+                    const isDevSelected = selection?.kind === 'device' && selection.path === dev.path
+                    return (
+                      <div
+                        key={dev.path}
+                        onClick={() => onSelectDevice(dev.path)}
+                        className={`group flex items-center gap-2 px-3 py-1.5 cursor-pointer transition-colors ${
+                          isDevSelected
+                            ? 'bg-blue-50 border-l-2 border-blue-400 -ml-px pl-[11px]'
+                            : 'hover:bg-gray-50'
+                        }`}
+                      >
+                        <Server size={11} className={`flex-shrink-0 ${isDevSelected ? 'text-blue-500' : 'text-gray-400'}`} />
+                        <div className="flex-1 min-w-0">
+                          <p className="text-xs font-medium text-gray-800 truncate">{dev.name}</p>
+                          <p className="text-[10px] text-gray-400 font-mono truncate">
+                            {dev.host ?? `${dev.point_count} pt${dev.point_count !== 1 ? 's' : ''}`}
+                          </p>
+                        </div>
+                        <button
+                          onClick={e => {
+                            e.stopPropagation()
+                            if (confirm(`Remove ${dev.name}?`)) removeDevice(dev.path)
+                          }}
+                          className="opacity-0 group-hover:opacity-100 p-0.5 text-red-400 hover:text-red-600 rounded transition-opacity flex-shrink-0"
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
             </div>
-            <button
-              onClick={e => {
-                e.stopPropagation()
-                if (confirm(`Remove network ${net.name || net.path}?`)) removeNetwork(net.path)
-              }}
-              className="opacity-0 group-hover:opacity-100 text-red-400 hover:text-red-600 transition-opacity mt-0.5 flex-shrink-0"
-            >
-              <Trash2 size={11} />
-            </button>
-          </div>
-        ))}
+          )
+        })}
       </div>
     </aside>
   )
 }
 
-// ---- Device List Panel ----
+// ---- Command Palette ----
 
-interface DeviceListProps {
-  networkPath: string
-  networkProtocol: string
-  selectedDevicePath: string | null
-  onSelect: (path: string) => void
-  onDiscover: () => void
-  onAddVirtual: () => void
+interface CmdItem {
+  kind: 'network' | 'device' | 'point'
+  path: string
+  name: string
+  sub: string
+  networkPath?: string
+  devicePath?: string
 }
 
-function DeviceList({ networkPath, networkProtocol, selectedDevicePath, onSelect, onDiscover, onAddVirtual }: DeviceListProps) {
-  const { data: allDevices, isLoading, error } = useDevices()
-  const { mutate: removeDevice } = useRemoveDevice()
-  const isVirtual = networkProtocol === 'virtual'
+interface CommandPaletteProps {
+  onClose: () => void
+  onSelectNetwork: (path: string) => void
+  onSelectDevice: (path: string) => void
+}
 
-  const devices = (allDevices ?? []).filter(d => d.network_path === networkPath)
+function CommandPalette({ onClose, onSelectNetwork, onSelectDevice }: CommandPaletteProps) {
+  const [query, setQuery] = useState('')
+  const [cursor, setCursor] = useState(0)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  const { data: networks } = useNetworks()
+  const { data: devices } = useDevices()
+  const { data: points } = usePoints()
+
+  const items = useMemo<CmdItem[]>(() => {
+    const all: CmdItem[] = []
+    for (const n of networks ?? [])
+      all.push({ kind: 'network', path: n.path, name: n.name || n.path, sub: protocolBadge(n.protocol) })
+    for (const d of devices ?? [])
+      all.push({ kind: 'device', path: d.path, name: d.name, sub: d.host ?? d.network_path, networkPath: d.network_path })
+    for (const p of points ?? [])
+      all.push({ kind: 'point', path: p.path, name: p.name, sub: `${p.value_type} · ${p.direction}`, devicePath: p.device_path })
+    return all
+  }, [networks, devices, points])
+
+  const filtered = useMemo(() => {
+    if (!query.trim()) return items.slice(0, 30)
+    const q = query.toLowerCase()
+    return items.filter(it =>
+      it.name.toLowerCase().includes(q) ||
+      it.path.toLowerCase().includes(q) ||
+      it.sub.toLowerCase().includes(q)
+    ).slice(0, 30)
+  }, [items, query])
+
+  useEffect(() => setCursor(0), [filtered])
+  useEffect(() => { inputRef.current?.focus() }, [])
+
+  function select(item: CmdItem) {
+    if (item.kind === 'network') {
+      onSelectNetwork(item.path)
+    } else if (item.kind === 'device') {
+      if (item.networkPath) onSelectNetwork(item.networkPath)
+      onSelectDevice(item.path)
+    } else {
+      if (item.devicePath) onSelectDevice(item.devicePath)
+    }
+    onClose()
+  }
+
+  function handleKey(e: React.KeyboardEvent) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); setCursor(c => Math.min(c + 1, filtered.length - 1)) }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); setCursor(c => Math.max(c - 1, 0)) }
+    else if (e.key === 'Enter') { e.preventDefault(); if (filtered[cursor]) select(filtered[cursor]) }
+    else if (e.key === 'Escape') { e.preventDefault(); onClose() }
+  }
 
   return (
-    <aside className="w-64 flex-shrink-0 border-r border-gray-200 flex flex-col bg-white">
-      <div className="flex items-center justify-between px-4 py-3 border-b border-gray-100">
-        <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider">Devices</span>
-        {isVirtual ? (
-          <button
-            onClick={onAddVirtual}
-            className="flex items-center gap-1 text-xs text-purple-600 hover:text-purple-800 px-2 py-1 rounded hover:bg-purple-50 transition-colors"
-          >
-            <Plus size={11} /> Add
-          </button>
-        ) : (
-          <button
-            onClick={onDiscover}
-            className="flex items-center gap-1 text-xs text-blue-600 hover:text-blue-800 px-2 py-1 rounded hover:bg-blue-50 transition-colors"
-          >
-            <Search size={11} /> Discover
-          </button>
-        )}
-      </div>
+    <div className="fixed inset-0 z-50 flex items-start justify-center pt-[15vh] bg-black/40" onClick={onClose}>
+      <div
+        className="bg-white rounded-xl shadow-2xl w-[560px] max-h-[60vh] flex flex-col overflow-hidden"
+        onClick={e => e.stopPropagation()}
+        onKeyDown={handleKey}
+      >
+        <div className="flex items-center gap-3 px-4 py-3 border-b border-gray-100">
+          <Search size={15} className="text-gray-400 flex-shrink-0" />
+          <input
+            ref={inputRef}
+            className="flex-1 text-sm focus:outline-none placeholder-gray-400"
+            placeholder="Search networks, devices, points…"
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+          />
+          <kbd className="text-[10px] text-gray-400 bg-gray-100 px-1.5 py-0.5 rounded font-mono">Esc</kbd>
+        </div>
 
-      <div className="flex-1 overflow-y-auto">
-        {isLoading && (
-          <div className="flex items-center gap-2 text-gray-400 text-xs px-4 py-3">
-            <Loader2 size={12} className="animate-spin" /> Loading…
-          </div>
-        )}
-        {error && (
-          <div className="flex items-center gap-2 text-red-400 text-xs px-4 py-3">
-            <AlertCircle size={12} /> {error.message}
-          </div>
-        )}
-        {!isLoading && devices.length === 0 && (
-          <div className="flex flex-col items-center justify-center py-12 text-gray-400 px-4 text-center">
-            <Server size={22} className="mb-2 opacity-40" />
-            <p className="text-xs">No devices</p>
-            <p className="text-xs mt-1 opacity-70">Click Discover to scan</p>
-          </div>
-        )}
+        <div className="flex-1 overflow-y-auto py-1">
+          {filtered.length === 0 && (
+            <p className="text-xs text-gray-400 text-center py-8">No results for &quot;{query}&quot;</p>
+          )}
+          {filtered.map((item, i) => (
+            <div
+              key={item.path}
+              className={`flex items-center gap-3 px-4 py-2.5 cursor-pointer transition-colors ${
+                i === cursor ? 'bg-blue-50' : 'hover:bg-gray-50'
+              }`}
+              onClick={() => select(item)}
+              onMouseEnter={() => setCursor(i)}
+            >
+              {item.kind === 'network' && <NetworkIcon size={13} className="text-blue-400 flex-shrink-0" />}
+              {item.kind === 'device' && <Server size={13} className="text-gray-400 flex-shrink-0" />}
+              {item.kind === 'point' && <Activity size={13} className="text-emerald-400 flex-shrink-0" />}
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-medium text-gray-800 truncate">{item.name}</span>
+                  <span className={`text-[9px] font-semibold uppercase px-1.5 py-0.5 rounded flex-shrink-0 ${
+                    item.kind === 'network' ? 'bg-blue-100 text-blue-600' :
+                    item.kind === 'device' ? 'bg-gray-100 text-gray-500' :
+                    'bg-emerald-100 text-emerald-600'
+                  }`}>{item.kind}</span>
+                </div>
+                <p className="text-xs text-gray-400 truncate">{item.sub}</p>
+              </div>
+            </div>
+          ))}
+        </div>
 
-        {devices.map((dev: DeviceSummary) => (
-          <div
-            key={dev.path}
-            onClick={() => onSelect(dev.path)}
-            className={`group flex items-center gap-2.5 px-4 py-3 cursor-pointer border-b border-gray-50 transition-colors ${
-              selectedDevicePath === dev.path
-                ? 'bg-blue-50 border-l-2 border-l-blue-400'
-                : 'hover:bg-gray-50'
-            }`}
-          >
-            <Server size={12} className={`flex-shrink-0 ${selectedDevicePath === dev.path ? 'text-blue-500' : 'text-gray-400'}`} />
-            <div className="flex-1 min-w-0">
-              <p className="text-xs font-medium text-gray-800 truncate">{dev.name}</p>
-              <p className="text-[10px] text-gray-400 font-mono truncate">{dev.host ?? dev.path}</p>
-            </div>
-            <div className="flex items-center gap-1.5 flex-shrink-0">
-              <span className="text-[10px] text-gray-400">{dev.point_count}pt{dev.point_count !== 1 ? 's' : ''}</span>
-              <button
-                onClick={e => {
-                  e.stopPropagation()
-                  if (confirm(`Remove ${dev.name}?`)) removeDevice(dev.path)
-                }}
-                className="opacity-0 group-hover:opacity-100 text-red-400 hover:text-red-600 transition-opacity"
-              >
-                <Trash2 size={11} />
-              </button>
-            </div>
-          </div>
-        ))}
+        <div className="px-4 py-2 border-t border-gray-100 flex items-center gap-4 text-[10px] text-gray-400">
+          <span><kbd className="bg-gray-100 px-1 rounded font-mono">↑↓</kbd> navigate</span>
+          <span><kbd className="bg-gray-100 px-1 rounded font-mono">↵</kbd> open</span>
+          <span><kbd className="bg-gray-100 px-1 rounded font-mono">Esc</kbd> close</span>
+        </div>
       </div>
-    </aside>
+    </div>
   )
 }
 
@@ -1493,12 +1622,10 @@ function DeviceDetail({ path, isVirtual = false, onAddPoint }: DeviceDetailProps
   function handleAddDiscovered(obj: DiscoveredObject) {
     const meta = inferPointMeta(obj.type)
     const rawName = obj.name || `${objectTypeName(obj.type)}${obj.instance}`
-    const slug = rawName.toLowerCase().replace(/[^a-z0-9]+/g, '_')
     const key = `${obj.type}:${obj.instance}`
     setAddingKey(key)
     addPoint(
       {
-        path: `${path}/${slug}`,
         name: rawName,
         value_type: meta.value_type,
         direction: meta.direction,
@@ -1539,7 +1666,7 @@ function DeviceDetail({ path, isVirtual = false, onAddPoint }: DeviceDetailProps
           <div>
             <h2 className="text-base font-semibold text-gray-900">{data.name}</h2>
             <div className="flex items-center gap-3 mt-1 text-xs text-gray-400 flex-wrap">
-              <span className="font-mono">{data.path}</span>
+              <span className="font-mono text-[10px]" title="UUID">ID: {data.id || '—'}</span>
               {data.host && <span className="font-mono">{data.host}</span>}
               {data.props?.device_instance !== undefined && (
                 <span>Instance {String(data.props.device_instance)}</span>
@@ -1587,7 +1714,7 @@ function DeviceDetail({ path, isVirtual = false, onAddPoint }: DeviceDetailProps
                   <th className="text-left px-3 py-2 text-gray-500 font-medium">Type</th>
                   <th className="text-left px-3 py-2 text-gray-500 font-medium">Dir</th>
                   <th className="text-left px-3 py-2 text-gray-500 font-medium">Scan</th>
-                  <th className="text-left px-3 py-2 text-gray-500 font-medium">Path</th>
+                  <th className="text-left px-3 py-2 text-gray-500 font-medium">ID</th>
                   <th className="w-8" />
                 </tr>
               </thead>
@@ -1637,7 +1764,7 @@ function DeviceDetail({ path, isVirtual = false, onAddPoint }: DeviceDetailProps
                         <td className="px-3 py-2.5 text-gray-500 uppercase text-[10px]">{pt.value_type}</td>
                         <td className="px-3 py-2.5 text-gray-500 text-[10px]">{pt.direction}</td>
                         <td className="px-3 py-2.5 text-gray-400">{pt.scan_rate_ms}ms</td>
-                        <td className="px-3 py-2.5 font-mono text-gray-400 text-[10px]">{pt.path}</td>
+                        <td className="px-3 py-2.5 font-mono text-gray-400 text-[10px]" title={pt.path}>{pt.id || '—'}</td>
                         <td className="px-3 py-2.5">
                           <div className="flex items-center gap-1 justify-end">
                             {isCommandable && (
@@ -1786,57 +1913,101 @@ export default function NetworkPage() {
   const [selectedNetwork, setSelectedNetwork] = useState<string | null>(null)
   const [selectedDevice, setSelectedDevice] = useState<string | null>(null)
   const [modal, setModal] = useState<Modal>(null)
+  const [paletteOpen, setPaletteOpen] = useState(false)
   const { data: networks } = useNetworks()
+  const { data: allDevices } = useDevices()
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
+        e.preventDefault()
+        setPaletteOpen(v => !v)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  useEffect(() => {
+    if (selectedNetwork && networks && !networks.find(n => n.path === selectedNetwork)) {
+      setSelectedNetwork(null)
+      setSelectedDevice(null)
+    }
+  }, [networks, selectedNetwork])
+
+  useEffect(() => {
+    if (selectedDevice && allDevices && !allDevices.find(d => d.path === selectedDevice)) {
+      setSelectedDevice(null)
+    }
+  }, [allDevices, selectedDevice])
 
   function handleSelectNetwork(path: string) {
     setSelectedNetwork(path)
     setSelectedDevice(null)
   }
 
+  function handleSelectDevice(path: string) {
+    setSelectedDevice(path)
+    const dev = allDevices?.find(d => d.path === path)
+    if (dev) setSelectedNetwork(dev.network_path)
+  }
+
   const selectedNetworkObj = networks?.find(n => n.path === selectedNetwork)
-  const isVirtualNetwork = selectedNetworkObj?.protocol === 'virtual'
+  const selectedDeviceNetObj = useMemo(() => {
+    if (!selectedDevice || !allDevices || !networks) return null
+    const dev = allDevices.find(d => d.path === selectedDevice)
+    return networks.find(n => n.path === dev?.network_path) ?? null
+  }, [selectedDevice, allDevices, networks])
+  const isVirtualNetwork = (selectedNetworkObj ?? selectedDeviceNetObj)?.protocol === 'virtual'
+
+  const selection: Selection = selectedDevice
+    ? { kind: 'device', path: selectedDevice }
+    : selectedNetwork
+      ? { kind: 'network', path: selectedNetwork }
+      : null
 
   return (
     <div className="flex h-full">
-      <NetworkList
-        selectedPath={selectedNetwork}
-        onSelect={handleSelectNetwork}
-        onAdd={() => setModal({ kind: 'addNetwork' })}
+      <SidebarTree
+        selection={selection}
+        onSelectNetwork={handleSelectNetwork}
+        onSelectDevice={handleSelectDevice}
+        onAddNetwork={() => setModal({ kind: 'addNetwork' })}
+        onDiscover={networkPath => setModal({ kind: 'discover', networkPath })}
+        onAddVirtual={networkPath => setModal({ kind: 'addVirtualDevice', networkPath })}
       />
 
-      {selectedNetwork ? (
-        <>
-          <DeviceList
-            networkPath={selectedNetwork}
-            networkProtocol={selectedNetworkObj?.protocol ?? ''}
-            selectedDevicePath={selectedDevice}
-            onSelect={setSelectedDevice}
-            onDiscover={() => setModal({ kind: 'discover', networkPath: selectedNetwork })}
-            onAddVirtual={() => setModal({ kind: 'addVirtualDevice', networkPath: selectedNetwork })}
-          />
-
-          {selectedDevice ? (
-            <DeviceDetail
-              path={selectedDevice}
-              isVirtual={isVirtualNetwork}
-              onAddPoint={() => setModal({ kind: 'addPoint', devicePath: selectedDevice, isVirtual: isVirtualNetwork ?? false })}
-            />
-          ) : (
-            <NetworkConfig path={selectedNetwork} />
-          )}
-        </>
+      {selectedDevice ? (
+        <DeviceDetail
+          path={selectedDevice}
+          isVirtual={isVirtualNetwork}
+          onAddPoint={() => setModal({ kind: 'addPoint', devicePath: selectedDevice, isVirtual: isVirtualNetwork ?? false })}
+        />
+      ) : selectedNetwork ? (
+        <NetworkConfig path={selectedNetwork} />
       ) : (
         <div className="flex-1 flex flex-col items-center justify-center text-gray-400">
           <NetworkIcon size={40} className="mb-4 opacity-25" />
-          <p className="text-sm">Select a network</p>
-          <p className="text-xs mt-1 opacity-70">or click + to add your first network</p>
+          <p className="text-sm">Select a network or device</p>
+          <p className="text-xs mt-1 opacity-70">
+            or press{' '}
+            <kbd className="bg-gray-100 text-gray-500 px-1.5 py-0.5 rounded font-mono text-[11px]">Ctrl+K</kbd>
+            {' '}to search
+          </p>
         </div>
+      )}
+
+      {paletteOpen && (
+        <CommandPalette
+          onClose={() => setPaletteOpen(false)}
+          onSelectNetwork={handleSelectNetwork}
+          onSelectDevice={handleSelectDevice}
+        />
       )}
 
       {modal?.kind === 'addNetwork' && (
         <AddNetworkModal onClose={() => setModal(null)} />
       )}
-
       {modal?.kind === 'discover' && (
         <DiscoverModal
           networkPath={modal.networkPath}
@@ -1844,7 +2015,6 @@ export default function NetworkPage() {
           onAddDevice={d => setModal({ kind: 'addDevice', discovered: d, networkPath: modal.networkPath })}
         />
       )}
-
       {modal?.kind === 'addDevice' && (
         <AddDeviceForm
           discovered={modal.discovered}
@@ -1852,14 +2022,12 @@ export default function NetworkPage() {
           onClose={() => setModal(null)}
         />
       )}
-
       {modal?.kind === 'addVirtualDevice' && (
         <AddVirtualDeviceModal
           networkPath={modal.networkPath}
           onClose={() => setModal(null)}
         />
       )}
-
       {modal?.kind === 'addPoint' && (
         <AddPointModal
           devicePath={modal.devicePath}

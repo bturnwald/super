@@ -447,6 +447,52 @@ func (e *Engine) ProjectName() string {
 func (e *Engine) Bus() *bus.Bus       { return e.bus }
 func (e *Engine) Registry() *Registry { return e.registry }
 
+// SetProjectName updates the in-memory project name.
+func (e *Engine) SetProjectName(name string) {
+	if e.project != nil {
+		e.project.Name = name
+	} else {
+		e.project = &Project{Name: name}
+	}
+}
+
+// Reset stops all running pollers, closes all drivers, stops all sheet
+// executors, and clears the registry. The engine context remains alive so
+// AddNetwork/AddDevice/AddPoint can be called immediately after.
+func (e *Engine) Reset(projectName string) {
+	// Stop device pollers (waits for each goroutine to exit).
+	e.mu.Lock()
+	paths := make([]string, 0, len(e.deviceStates))
+	for path := range e.deviceStates {
+		paths = append(paths, path)
+	}
+	e.mu.Unlock()
+	for _, path := range paths {
+		e.stopDevicePoller(path)
+	}
+
+	// Close all network drivers.
+	e.mu.Lock()
+	for _, ns := range e.networkStates {
+		_ = ns.driver.Close()
+	}
+	e.networkStates = make(map[string]*networkState)
+	e.mu.Unlock()
+
+	// Stop all sheet executors.
+	e.sheetMu.Lock()
+	for _, exec := range e.executors {
+		exec.Stop()
+	}
+	e.executors = make(map[string]*dataflow.Executor)
+	e.sheets = make(map[string]*dataflow.Sheet)
+	e.sheetMu.Unlock()
+
+	// Clear the registry in-place (pointer stays valid for concurrent readers).
+	e.registry.Clear()
+	e.project = &Project{Name: projectName}
+}
+
 // SetSlotPusher registers a callback invoked after every wire sheet wave settles.
 // The hub calls this to push live slot values to WebSocket subscribers.
 func (e *Engine) SetSlotPusher(fn func(sheetID string, slots map[string]map[string]any)) {

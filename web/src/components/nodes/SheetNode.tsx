@@ -29,7 +29,10 @@ export default function SheetNode(props: NodeProps) {
   const { inputs, outputs } = getSlots(nodeType)
   const cat = getCategory(nodeType)
   const hasConfig = nodeType === 'point_read' || nodeType === 'point_write'
-  const configPath = hasConfig ? String(config?.path ?? '') : ''
+  // Show display name if set (label), otherwise fall back to the raw path
+  const configLabel = hasConfig
+    ? String(config?.label ?? config?.path ?? '')
+    : ''
 
   const rows = Math.max(inputs.length, outputs.length, 1)
   const bodyH = PAD_V * 2 + rows * SLOT_H
@@ -58,8 +61,9 @@ export default function SheetNode(props: NodeProps) {
           <div
             style={{ height: CONFIG_H }}
             className="flex items-center px-2.5 bg-gray-50 border-b border-gray-100 text-gray-500 truncate"
+            title={String(config?.path ?? '')}
           >
-            {configPath}
+            {configLabel}
           </div>
         )}
 

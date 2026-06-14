@@ -129,6 +129,16 @@ func (r *Registry) AllDevices() []*model.Device {
 	return out
 }
 
+func (r *Registry) AllPoints() []*model.Point {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]*model.Point, 0, len(r.points))
+	for _, p := range r.points {
+		out = append(out, p)
+	}
+	return out
+}
+
 func (r *Registry) DevicesForNetwork(networkPath string) []*model.Device {
 	r.mu.RLock()
 	paths := r.networkDevices[networkPath]
@@ -203,6 +213,18 @@ func (r *Registry) PointCount(devicePath string) int {
 	n := len(r.devicePoints[devicePath])
 	r.mu.RUnlock()
 	return n
+}
+
+// Clear removes all data from the registry, resetting it to an empty state.
+func (r *Registry) Clear() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.networks = make(map[string]*model.Network)
+	r.devices = make(map[string]*model.Device)
+	r.points = make(map[string]*model.Point)
+	r.networkDevices = make(map[string][]string)
+	r.devicePoints = make(map[string][]string)
+	r.pointDevice = make(map[string]string)
 }
 
 // ---- Helpers ----

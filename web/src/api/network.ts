@@ -4,6 +4,7 @@ import { api } from './client'
 // ---- Types ----
 
 export interface Network {
+  id: string
   path: string
   name: string
   desc?: string
@@ -13,6 +14,7 @@ export interface Network {
 }
 
 export interface DeviceSummary {
+  id: string
   path: string
   name: string
   desc?: string
@@ -23,6 +25,7 @@ export interface DeviceSummary {
 }
 
 export interface PointSummary {
+  id: string
   path: string
   name: string
   desc?: string
@@ -70,7 +73,6 @@ export interface PriorityArrayResult {
 }
 
 export interface AddNetworkPayload {
-  path: string
   name: string
   desc?: string
   protocol: string
@@ -78,7 +80,6 @@ export interface AddNetworkPayload {
 }
 
 export interface AddDevicePayload {
-  path: string
   name: string
   desc?: string
   network_path: string
@@ -86,7 +87,6 @@ export interface AddDevicePayload {
 }
 
 export interface AddPointPayload {
-  path: string
   name: string
   desc?: string
   value_type: string
@@ -121,6 +121,45 @@ export function inferPointMeta(objType: number): { value_type: string; direction
     case 19: return { value_type: 'enum', direction: 'inout' } // MSV
     default: return { value_type: 'float', direction: 'inout' }
   }
+}
+
+// ---- Project hooks ----
+
+export interface Project {
+  name: string
+  network_count: number
+  device_count: number
+  point_count: number
+}
+
+export function useProject() {
+  return useQuery({
+    queryKey: ['project'],
+    queryFn: () => api.get<Project>('/project'),
+    refetchInterval: 30_000,
+  })
+}
+
+export function useUpdateProject() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (name: string) => api.put<Project>('/project', { name }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['project'] }),
+  })
+}
+
+export function useResetProject() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: () => api.post<Project>('/project/reset', {}),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['project'] })
+      qc.invalidateQueries({ queryKey: ['networks'] })
+      qc.invalidateQueries({ queryKey: ['devices'] })
+      qc.invalidateQueries({ queryKey: ['points'] })
+      qc.invalidateQueries({ queryKey: ['sheets'] })
+    },
+  })
 }
 
 // ---- Network hooks ----
@@ -315,5 +354,15 @@ export function useReleasePoint() {
       qc.invalidateQueries({ queryKey: ['priority', vars.path] })
       qc.invalidateQueries({ queryKey: ['device'] })
     },
+  })
+}
+
+// ---- All-points hook (for wire sheet point picker) ----
+
+export function usePoints() {
+  return useQuery({
+    queryKey: ['points'],
+    queryFn: () => api.get<PointSummary[]>('/points'),
+    refetchInterval: 10_000,
   })
 }

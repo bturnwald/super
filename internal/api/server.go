@@ -32,6 +32,8 @@ func NewServer(eng *engine.Engine, b *bus.Bus, st *store.Store, addr string) *Se
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Get("/health", makeHealth())
 		r.Get("/project", makeGetProject(eng))
+		r.Put("/project", makeUpdateProject(eng, st))
+		r.Post("/project/reset", makeResetProject(eng, st))
 
 		// Networks
 		r.Get("/networks", makeListNetworks(eng))
@@ -49,6 +51,7 @@ func NewServer(eng *engine.Engine, b *bus.Bus, st *store.Store, addr string) *Se
 		r.Delete("/devices/*", makeRemoveDevice(eng, st))
 
 		// Points — exact routes before wildcard
+		r.Get("/points", makeListPoints(eng))
 		r.Get("/points/priority", makeReadPriorityArray(eng))  // ?path=/net/dev/pt
 		r.Post("/points/override", makeOverridePoint(eng))     // ?path=/net/dev/pt body:{value,priority}
 		r.Delete("/points/override", makeReleasePoint(eng))    // ?path=/net/dev/pt&priority=N
