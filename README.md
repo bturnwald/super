@@ -48,3 +48,11 @@ On first boot with an empty database the app shows a setup wizard. To pre-seed f
 ```powershell
 go run ./cmd/supervisor -data ./data -project ./project.json
 ```
+
+## Documentation
+
+- [docs/bacnet.md](docs/bacnet.md) — BACnet/IP driver: wire protocol, services, concurrency model
+- [docs/engine.md](docs/engine.md) — runtime orchestrator: registry, driver/poller lifecycle, bus, sheet executors
+- [docs/api.md](docs/api.md) — REST API and WebSocket layer
+- [docs/dataflow.md](docs/dataflow.md) — wire sheet graph engine: nodes, executor, built-in node types
+- [docs/backlog.md](docs/backlog.md) — prioritized list of known gaps and planned work

@@ -2,11 +2,16 @@ package api
 
 import (
 	"bas-supervisor/internal/dataflow"
+	"bas-supervisor/internal/diag"
 	"bas-supervisor/internal/engine"
 	"bas-supervisor/internal/model"
+	"bas-supervisor/internal/safeguard"
 	"bas-supervisor/internal/store"
+	"bas-supervisor/internal/sysrestart"
 	"encoding/json"
+	"log"
 	"net/http"
+	"runtime"
 	"strconv"
 	"time"
 
@@ -68,8 +73,10 @@ type pointResponse struct {
 	Units      string         `json:"units,omitempty"`
 	ScanRateMs int64          `json:"scan_rate_ms"`
 	Props      map[string]any `json:"props,omitempty"`
+	Enabled    bool           `json:"enabled"`
 	Value      any            `json:"value"`
 	Status     uint8          `json:"status"`
+	Detail     string         `json:"detail,omitempty"`
 	Timestamp  time.Time      `json:"timestamp"`
 }
 
@@ -129,16 +136,97 @@ func makeResetProject(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 	}
 }
 
+// ---- Settings ----
+
+type autoRestartResponse struct {
+	Enabled bool `json:"enabled"`
+}
+
+func makeGetAutoRestart(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, autoRestartResponse{Enabled: sysrestart.Enabled(st)})
+	}
+}
+
+// makeSetAutoRestart persists the toggle and applies it to the OS service
+// recovery config immediately (best-effort — it's reconciled again on every
+// supervisor startup, so a failure here, e.g. running interactively during
+// development, isn't fatal to the request).
+func makeSetAutoRestart(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		if err := sysrestart.SetEnabled(st, body.Enabled); err != nil {
+			writeError(w, http.StatusInternalServerError, "save setting: "+err.Error())
+			return
+		}
+		if err := sysrestart.SetRecoveryEnabled(sysrestart.ServiceName, body.Enabled); err != nil {
+			log.Printf("sysrestart: %v", err)
+		}
+		writeJSON(w, http.StatusOK, autoRestartResponse{Enabled: body.Enabled})
+	}
+}
+
+// ---- Diagnostics ----
+
+const defaultDiagLogLimit = 500
+
+func makeGetDiagLogs(diagBuf *diag.RingBuffer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		limit := defaultDiagLogLimit
+		if v := r.URL.Query().Get("limit"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				limit = n
+			}
+		}
+		writeJSON(w, http.StatusOK, diagBuf.Snapshot(limit))
+	}
+}
+
+type diagStatusResponse struct {
+	UptimeSeconds   float64   `json:"uptime_seconds"`
+	StartTime       time.Time `json:"start_time"`
+	RecoveredPanics int64     `json:"recovered_panics"`
+	Goroutines      int       `json:"goroutines"`
+}
+
+func makeGetDiagStatus(diagBuf *diag.RingBuffer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		start := diagBuf.StartTime()
+		writeJSON(w, http.StatusOK, diagStatusResponse{
+			UptimeSeconds:   time.Since(start).Seconds(),
+			StartTime:       start,
+			RecoveredPanics: safeguard.RecoveredCount(),
+			Goroutines:      runtime.NumGoroutine(),
+		})
+	}
+}
+
 func buildProjectResponse(eng *engine.Engine) projectResponse {
 	reg := eng.Registry()
-	var pointCount int
+	var networkCount, deviceCount, pointCount int
+	for _, n := range reg.AllNetworks() {
+		if engine.IsInternalPath(n.Path) {
+			continue
+		}
+		networkCount++
+	}
 	for _, dev := range reg.AllDevices() {
+		if engine.IsInternalPath(dev.Path) {
+			continue
+		}
+		deviceCount++
 		pointCount += reg.PointCount(dev.Path)
 	}
 	return projectResponse{
 		Name:         eng.ProjectName(),
-		NetworkCount: len(reg.AllNetworks()),
-		DeviceCount:  len(reg.AllDevices()),
+		NetworkCount: networkCount,
+		DeviceCount:  deviceCount,
 		PointCount:   pointCount,
 	}
 }
@@ -150,6 +238,9 @@ func makeListNetworks(eng *engine.Engine) http.HandlerFunc {
 		networks := eng.Registry().AllNetworks()
 		resp := make([]networkResponse, 0, len(networks))
 		for _, n := range networks {
+			if engine.IsInternalPath(n.Path) {
+				continue
+			}
 			resp = append(resp, toNetworkResponse(n, eng.Registry()))
 		}
 		writeJSON(w, http.StatusOK, resp)
@@ -160,7 +251,7 @@ func makeGetNetwork(eng *engine.Engine) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		path := pathParam(r)
 		n, ok := eng.Registry().Network(path)
-		if !ok {
+		if !ok || engine.IsInternalPath(path) {
 			writeError(w, http.StatusNotFound, "network not found: "+path)
 			return
 		}
@@ -259,6 +350,9 @@ func makeListDevices(eng *engine.Engine) http.HandlerFunc {
 		devices := eng.Registry().AllDevices()
 		resp := make([]deviceResponse, 0, len(devices))
 		for _, d := range devices {
+			if engine.IsInternalPath(d.Path) {
+				continue
+			}
 			resp = append(resp, toDeviceResponse(d, eng.Registry(), false))
 		}
 		writeJSON(w, http.StatusOK, resp)
@@ -269,7 +363,7 @@ func makeGetDevice(eng *engine.Engine) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		path := pathParam(r)
 		dev, ok := eng.Registry().Device(path)
-		if !ok {
+		if !ok || engine.IsInternalPath(path) {
 			writeError(w, http.StatusNotFound, "device not found: "+path)
 			return
 		}
@@ -333,6 +427,9 @@ func makeListPoints(eng *engine.Engine) http.HandlerFunc {
 		points := eng.Registry().AllPoints()
 		resp := make([]pointResponse, 0, len(points))
 		for _, p := range points {
+			if engine.IsInternalPath(p.DevicePath) {
+				continue
+			}
 			resp = append(resp, toPointResponse(p))
 		}
 		writeJSON(w, http.StatusOK, resp)
@@ -418,6 +515,28 @@ func makeReleasePoint(eng *engine.Engine) http.HandlerFunc {
 	}
 }
 
+// makeForcePoll triggers one immediate, out-of-band read of a single point,
+// independent of its scan-rate schedule and Enabled state.
+func makeForcePoll(eng *engine.Engine) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		pointPath := r.URL.Query().Get("path")
+		if pointPath == "" {
+			writeError(w, http.StatusBadRequest, "path query param required")
+			return
+		}
+		if _, err := eng.PollPointNow(r.Context(), pointPath); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		pt, ok := eng.Registry().Point(pointPath)
+		if !ok {
+			writeError(w, http.StatusNotFound, "point not found: "+pointPath)
+			return
+		}
+		writeJSON(w, http.StatusOK, toPointResponse(pt))
+	}
+}
+
 func makeWritePoint(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		path := pathParam(r)
@@ -489,6 +608,11 @@ func makeAddPoint(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			Units:      body.Units,
 			EnumSet:    body.EnumSet,
 			ScanRate:   time.Duration(body.ScanRateMs) * time.Millisecond,
+			// New points always start enabled — "enabled" is intentionally
+			// not part of the create payload at all (see makeUpdatePoint),
+			// avoiding the Go zero-value trap where an omitted JSON bool
+			// would otherwise silently create a disabled point.
+			Enabled: true,
 		}
 		if pt.Props == nil {
 			pt.Props = make(map[string]any)
@@ -501,6 +625,63 @@ func makeAddPoint(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			_ = st.SavePoint(pt)
 		}
 		writeJSON(w, http.StatusCreated, toPointResponse(pt))
+	}
+}
+
+// makeUpdatePoint edits an existing point's definition (name/desc/units/
+// value_type/direction/props/scan_rate — everything except its live value,
+// which PUT /points/* handles). Protocol-agnostic: any driver's points can
+// use this, though today only the HTTP network's edit-point UI calls it.
+func makeUpdatePoint(eng *engine.Engine, st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		path := pathParam(r)
+		pt, ok := eng.Registry().Point(path)
+		if !ok {
+			writeError(w, http.StatusNotFound, "point not found: "+path)
+			return
+		}
+		var body struct {
+			Name       string         `json:"name"`
+			Desc       string         `json:"desc"`
+			ValueType  string         `json:"value_type"`
+			Direction  string         `json:"direction"`
+			Units      string         `json:"units"`
+			EnumSet    []string       `json:"enum_set"`
+			ScanRateMs int64          `json:"scan_rate_ms"`
+			Props      map[string]any `json:"props"`
+			Enabled    bool           `json:"enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+
+		newScanRate := time.Duration(body.ScanRateMs) * time.Millisecond
+		scanRateChanged := newScanRate != pt.ScanRate
+
+		pt.Name = body.Name
+		pt.Desc = body.Desc
+		pt.ValueType = model.ValueType(body.ValueType)
+		pt.Direction = model.Direction(body.Direction)
+		pt.Units = body.Units
+		pt.EnumSet = body.EnumSet
+		pt.ScanRate = newScanRate
+		pt.Props = body.Props
+		pt.Enabled = body.Enabled
+		if pt.Props == nil {
+			pt.Props = make(map[string]any)
+		}
+
+		if scanRateChanged {
+			if err := eng.RestartDevicePoller(pt.DevicePath); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+		if st != nil {
+			_ = st.SavePoint(pt)
+		}
+		writeJSON(w, http.StatusOK, toPointResponse(pt))
 	}
 }
 
@@ -569,13 +750,15 @@ func makeDiscover(eng *engine.Engine) http.HandlerFunc {
 // ---- Sheet handlers ----
 
 type sheetSummaryResponse struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	FolderID string `json:"folder_id,omitempty"`
 }
 
 type sheetDetailResponse struct {
 	ID         string                    `json:"id"`
 	Name       string                    `json:"name"`
+	FolderID   string                    `json:"folder_id,omitempty"`
 	Nodes      []sheetNodeResponse       `json:"nodes"`
 	Links      []sheetLinkResponse       `json:"links"`
 	SlotValues map[string]map[string]any `json:"slot_values,omitempty"`
@@ -601,7 +784,7 @@ func makeListSheets(eng *engine.Engine) http.HandlerFunc {
 		sheets := eng.AllSheets()
 		resp := make([]sheetSummaryResponse, 0, len(sheets))
 		for _, s := range sheets {
-			resp = append(resp, sheetSummaryResponse{ID: s.ID, Name: s.Name})
+			resp = append(resp, sheetSummaryResponse{ID: s.ID, Name: s.Name, FolderID: s.FolderID})
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}
@@ -615,7 +798,7 @@ func makeGetSheet(eng *engine.Engine) http.HandlerFunc {
 			writeError(w, http.StatusNotFound, "sheet not found: "+id)
 			return
 		}
-		resp := sheetDetailResponse{ID: s.ID, Name: s.Name}
+		resp := sheetDetailResponse{ID: s.ID, Name: s.Name, FolderID: s.FolderID}
 		for _, n := range s.Graph.Nodes() {
 			nr := sheetNodeResponse{ID: n.ID(), Type: n.Type(), Config: n.Config()}
 			if s.NodePositions != nil {
@@ -656,10 +839,10 @@ func makeAddSheet(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 		}
 		if st != nil {
 			if payload, err := json.Marshal(&s); err == nil {
-				_ = st.SaveSheet(s.ID, s.Name, string(payload))
+				_ = st.SaveSheet(s.ID, s.Name, s.FolderID, string(payload))
 			}
 		}
-		writeJSON(w, http.StatusCreated, sheetSummaryResponse{ID: s.ID, Name: s.Name})
+		writeJSON(w, http.StatusCreated, sheetSummaryResponse{ID: s.ID, Name: s.Name, FolderID: s.FolderID})
 	}
 }
 
@@ -674,6 +857,10 @@ func makeRemoveSheet(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 	}
 }
 
+// makeUpdateSheet handles a full graph save from the wire sheet editor. The
+// editor's save payload never includes folder_id — folder placement is
+// exclusively changed via makeMoveSheet — so the sheet's current FolderID is
+// carried forward here rather than being reset to "" by a normal graph edit.
 func makeUpdateSheet(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
@@ -683,6 +870,9 @@ func makeUpdateSheet(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			return
 		}
 		s.ID = id
+		if existing, _, ok := eng.Sheet(id); ok {
+			s.FolderID = existing.FolderID
+		}
 		eng.RemoveSheet(id)
 		if err := eng.AddSheet(&s); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -690,10 +880,188 @@ func makeUpdateSheet(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 		}
 		if st != nil {
 			if payload, err := json.Marshal(&s); err == nil {
-				_ = st.SaveSheet(s.ID, s.Name, string(payload))
+				_ = st.SaveSheet(s.ID, s.Name, s.FolderID, string(payload))
 			}
 		}
-		writeJSON(w, http.StatusOK, sheetSummaryResponse{ID: s.ID, Name: s.Name})
+		writeJSON(w, http.StatusOK, sheetSummaryResponse{ID: s.ID, Name: s.Name, FolderID: s.FolderID})
+	}
+}
+
+// makeMoveSheet changes a sheet's folder placement only. Unlike
+// makeUpdateSheet, this never touches the live graph/executor — it mutates
+// the engine's in-memory Sheet.FolderID directly (eng.Sheet returns a
+// pointer into the engine's own map) and persists the change.
+func makeMoveSheet(eng *engine.Engine, st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		var body struct {
+			FolderID string `json:"folder_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		s, _, ok := eng.Sheet(id)
+		if !ok {
+			writeError(w, http.StatusNotFound, "sheet not found: "+id)
+			return
+		}
+		s.FolderID = body.FolderID
+		if st != nil {
+			if payload, err := json.Marshal(s); err == nil {
+				_ = st.SaveSheet(s.ID, s.Name, s.FolderID, string(payload))
+			}
+		}
+		writeJSON(w, http.StatusOK, sheetSummaryResponse{ID: s.ID, Name: s.Name, FolderID: s.FolderID})
+	}
+}
+
+// ---- Sheet folder handlers ----
+//
+// Folders are pure organizational metadata with no runtime/execution
+// behavior — these handlers talk to the store directly and never involve
+// the engine, except makeDeleteSheetFolder which must also stop/remove any
+// sheets cascaded into the deletion.
+
+type sheetFolderResponse struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	ParentID string `json:"parent_id,omitempty"`
+}
+
+// sheetFolderDescendants returns the set of folder IDs reachable from
+// rootID (including rootID itself) by walking parent_id edges in folders.
+// Used both to cascade-delete a folder's contents and to reject a
+// rename/move that would create a cycle in the tree.
+func sheetFolderDescendants(folders []store.SheetFolderRow, rootID string) map[string]bool {
+	children := make(map[string][]string, len(folders))
+	for _, f := range folders {
+		children[f.ParentID] = append(children[f.ParentID], f.ID)
+	}
+	set := map[string]bool{rootID: true}
+	queue := []string{rootID}
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		for _, childID := range children[id] {
+			if !set[childID] {
+				set[childID] = true
+				queue = append(queue, childID)
+			}
+		}
+	}
+	return set
+}
+
+func makeListSheetFolders(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if st == nil {
+			writeJSON(w, http.StatusOK, []sheetFolderResponse{})
+			return
+		}
+		folders, err := st.LoadSheetFolders()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		resp := make([]sheetFolderResponse, len(folders))
+		for i, f := range folders {
+			resp[i] = sheetFolderResponse{ID: f.ID, Name: f.Name, ParentID: f.ParentID}
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}
+}
+
+func makeAddSheetFolder(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Name     string `json:"name"`
+			ParentID string `json:"parent_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		if body.Name == "" {
+			writeError(w, http.StatusBadRequest, "name is required")
+			return
+		}
+		id := model.NewID()
+		if st != nil {
+			if err := st.SaveSheetFolder(id, body.Name, body.ParentID); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+		writeJSON(w, http.StatusCreated, sheetFolderResponse{ID: id, Name: body.Name, ParentID: body.ParentID})
+	}
+}
+
+// makeUpdateSheetFolder handles both rename and move (reparent) — both are
+// just "update these two fields" against the same row.
+func makeUpdateSheetFolder(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		var body struct {
+			Name     string `json:"name"`
+			ParentID string `json:"parent_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		if body.Name == "" {
+			writeError(w, http.StatusBadRequest, "name is required")
+			return
+		}
+		if st == nil {
+			writeError(w, http.StatusServiceUnavailable, "store not available")
+			return
+		}
+		if body.ParentID != "" {
+			folders, err := st.LoadSheetFolders()
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if sheetFolderDescendants(folders, id)[body.ParentID] {
+				writeError(w, http.StatusBadRequest, "cannot move a folder into itself or one of its own subfolders")
+				return
+			}
+		}
+		if err := st.SaveSheetFolder(id, body.Name, body.ParentID); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, sheetFolderResponse{ID: id, Name: body.Name, ParentID: body.ParentID})
+	}
+}
+
+func makeDeleteSheetFolder(eng *engine.Engine, st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		if st == nil {
+			writeError(w, http.StatusServiceUnavailable, "store not available")
+			return
+		}
+		folders, err := st.LoadSheetFolders()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		doomed := sheetFolderDescendants(folders, id)
+
+		for _, s := range eng.AllSheets() {
+			if !doomed[s.FolderID] {
+				continue
+			}
+			eng.RemoveSheet(s.ID)
+			_ = st.DeleteSheet(s.ID)
+		}
+		for folderID := range doomed {
+			_ = st.DeleteSheetFolder(folderID)
+		}
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
@@ -793,8 +1161,10 @@ func toPointResponse(p *model.Point) pointResponse {
 		Units:      p.Units,
 		ScanRateMs: p.ScanRate.Milliseconds(),
 		Props:      p.Props,
+		Enabled:    p.Enabled,
 		Value:      p.Current.Raw,
 		Status:     uint8(p.Current.Status),
+		Detail:     p.Current.Detail,
 		Timestamp:  p.Current.Timestamp,
 	}
 }

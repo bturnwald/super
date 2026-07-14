@@ -20,6 +20,7 @@ var DefaultRegistry NodeFactory = &panicRegistry{}
 type Sheet struct {
 	ID            string
 	Name          string
+	FolderID      string // "" = root; pure UI organizational metadata, like NodePositions
 	Graph         *Graph
 	NodePositions map[string][2]float64 // node id → [x, y]
 }
@@ -32,10 +33,11 @@ func NewSheet(id, name string) *Sheet {
 // ---- Serialisation ----
 
 type sheetJSON struct {
-	ID    string       `json:"id"`
-	Name  string       `json:"name"`
-	Nodes []nodeJSON   `json:"nodes"`
-	Links []Link       `json:"links"`
+	ID       string     `json:"id"`
+	Name     string     `json:"name"`
+	FolderID string     `json:"folder_id,omitempty"`
+	Nodes    []nodeJSON `json:"nodes"`
+	Links    []Link     `json:"links"`
 }
 
 type nodeJSON struct {
@@ -60,10 +62,11 @@ func (s *Sheet) MarshalJSON() ([]byte, error) {
 		}
 	}
 	return json.Marshal(sheetJSON{
-		ID:    s.ID,
-		Name:  s.Name,
-		Nodes: nj,
-		Links: s.Graph.Links(),
+		ID:       s.ID,
+		Name:     s.Name,
+		FolderID: s.FolderID,
+		Nodes:    nj,
+		Links:    s.Graph.Links(),
 	})
 }
 
@@ -76,6 +79,7 @@ func (s *Sheet) UnmarshalJSON(data []byte) error {
 
 	s.ID = sj.ID
 	s.Name = sj.Name
+	s.FolderID = sj.FolderID
 	s.Graph = NewGraph()
 	s.NodePositions = make(map[string][2]float64)
 

@@ -36,6 +36,7 @@ type Point struct {
 	Units      string
 	EnumSet    []string      // ordinal labels for TypeEnum (index == raw uint value)
 	ScanRate   time.Duration // 0 = COV / push-only
+	Enabled    bool          // false = polling paused; last known value/status frozen
 	Current    Value
 }
 

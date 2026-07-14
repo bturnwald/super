@@ -35,8 +35,10 @@ export interface PointSummary {
   units?: string
   scan_rate_ms: number
   props?: Record<string, unknown>
+  enabled: boolean
   value: unknown
   status: number
+  detail?: string
   timestamp: string
 }
 
@@ -94,6 +96,9 @@ export interface AddPointPayload {
   units?: string
   scan_rate_ms: number
   props: Record<string, unknown>
+  // Only ever set by useUpdatePoint — create payloads never include this;
+  // new points always start enabled (see makeAddPoint on the backend).
+  enabled?: boolean
 }
 
 // ---- BACnet helpers ----
@@ -159,6 +164,58 @@ export function useResetProject() {
       qc.invalidateQueries({ queryKey: ['points'] })
       qc.invalidateQueries({ queryKey: ['sheets'] })
     },
+  })
+}
+
+// ---- Settings hooks ----
+
+export interface AutoRestartSetting {
+  enabled: boolean
+}
+
+export function useAutoRestart() {
+  return useQuery({
+    queryKey: ['settings', 'auto-restart'],
+    queryFn: () => api.get<AutoRestartSetting>('/settings/auto-restart'),
+  })
+}
+
+export function useSetAutoRestart() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (enabled: boolean) => api.put<AutoRestartSetting>('/settings/auto-restart', { enabled }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['settings', 'auto-restart'] }),
+  })
+}
+
+// ---- Diagnostics hooks ----
+
+export interface DiagLogEntry {
+  seq: number
+  time: string
+  line: string
+}
+
+export interface DiagStatus {
+  uptime_seconds: number
+  start_time: string
+  recovered_panics: number
+  goroutines: number
+}
+
+export function useDiagLogs(limit = 500) {
+  return useQuery({
+    queryKey: ['diagnostics', 'logs', limit],
+    queryFn: () => api.get<DiagLogEntry[]>(`/diagnostics/logs?limit=${limit}`),
+    refetchInterval: 3000,
+  })
+}
+
+export function useDiagStatus() {
+  return useQuery({
+    queryKey: ['diagnostics', 'status'],
+    queryFn: () => api.get<DiagStatus>('/diagnostics/status'),
+    refetchInterval: 5000,
   })
 }
 
@@ -306,6 +363,32 @@ export function useAddPoint(devicePath: string) {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['device', devicePath] })
       qc.invalidateQueries({ queryKey: ['devices'] })
+    },
+  })
+}
+
+export function useUpdatePoint() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ path, ...payload }: AddPointPayload & { path: string }) =>
+      api.patch<PointSummary>(`/points${path}`, payload),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['device'] })
+      qc.invalidateQueries({ queryKey: ['devices'] })
+      qc.invalidateQueries({ queryKey: ['points'] })
+    },
+  })
+}
+
+export function usePollPointNow() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (pointPath: string) =>
+      api.post<PointSummary>(`/points/poll?path=${encodeURIComponent(pointPath)}`, {}),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['device'] })
+      qc.invalidateQueries({ queryKey: ['devices'] })
+      qc.invalidateQueries({ queryKey: ['points'] })
     },
   })
 }

@@ -1,6 +1,9 @@
 import React, { useState } from 'react'
 import { Check, Loader2, AlertTriangle, X, Download } from 'lucide-react'
-import { useProject, useUpdateProject, useResetProject, useNetworks, useDevices } from '../api/network'
+import {
+  useProject, useUpdateProject, useResetProject, useNetworks, useDevices,
+  useAutoRestart, useSetAutoRestart,
+} from '../api/network'
 import { useNavigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 
@@ -10,9 +13,11 @@ export default function Settings() {
   const { data: project } = useProject()
   const { data: networks } = useNetworks()
   const { data: devices } = useDevices()
+  const { data: autoRestart } = useAutoRestart()
 
   const { mutate: updateProject, isPending: savePending, isSuccess: saveSuccess } = useUpdateProject()
   const { mutate: resetProject, isPending: resetPending } = useResetProject()
+  const { mutate: setAutoRestart, isPending: autoRestartPending } = useSetAutoRestart()
 
   const [name, setName] = useState('')
   const [initialised, setInitialised] = useState(false)
@@ -150,6 +155,32 @@ export default function Settings() {
               >
                 <Download size={13} />
                 Export
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* Reliability section */}
+        <section>
+          <h2 className="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-3">Reliability</h2>
+          <div className="bg-white rounded-lg border border-gray-200">
+            <div className="px-5 py-4 flex items-center justify-between">
+              <div>
+                <p className="text-sm font-medium text-gray-900">Restart automatically after a crash</p>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  Lets Windows restart the supervisor service if it crashes unexpectedly,
+                  so it keeps running unattended. Recommended for production deployments.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoRestart?.enabled ?? true}
+                disabled={autoRestartPending}
+                onClick={() => setAutoRestart(!(autoRestart?.enabled ?? true))}
+                className={`relative inline-flex h-5 w-9 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors disabled:opacity-50 ${(autoRestart?.enabled ?? true) ? 'bg-blue-600' : 'bg-gray-200'}`}
+              >
+                <span className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow ring-0 transition-transform ${(autoRestart?.enabled ?? true) ? 'translate-x-4' : 'translate-x-0'}`} />
               </button>
             </div>
           </div>

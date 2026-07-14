@@ -3,6 +3,7 @@ package ws
 import (
 	"bas-supervisor/internal/bus"
 	"bas-supervisor/internal/engine"
+	"bas-supervisor/internal/safeguard"
 	"context"
 	"encoding/json"
 	"log"
@@ -29,7 +30,7 @@ type Hub struct {
 	mu        sync.RWMutex
 	clients   map[*Client]struct{}
 	pathSubs  map[string]map[*Client]struct{} // point path → subscribed clients
-	allSubs   map[*Client]struct{}             // clients subscribed to every point
+	allSubs   map[*Client]struct{}            // clients subscribed to every point
 	sheetSubs map[string]map[*Client]struct{} // sheet ID → subscribed clients
 }
 
@@ -53,7 +54,7 @@ func (h *Hub) Run(ctx context.Context) {
 	for {
 		select {
 		case event := <-ch:
-			h.broadcast(event)
+			safeguard.Try("ws.hub.broadcast", func() { h.broadcast(event) })
 		case <-ctx.Done():
 			return
 		}
@@ -263,9 +264,9 @@ type ValueMessage struct {
 
 // SheetSlotsMessage is sent after every executor wave to subscribed sheet clients.
 type SheetSlotsMessage struct {
-	Type    string                       `json:"type"`
-	SheetID string                       `json:"sheet_id"`
-	Slots   map[string]map[string]any    `json:"slots"`
+	Type    string                    `json:"type"`
+	SheetID string                    `json:"sheet_id"`
+	Slots   map[string]map[string]any `json:"slots"`
 }
 
 // ErrorMessage is sent from server → client on error.

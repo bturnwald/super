@@ -1,8 +1,10 @@
 package bacnet
 
 import (
+	"bas-supervisor/internal/safeguard"
 	"context"
 	"fmt"
+	"log"
 	"net"
 	"sync"
 	"time"
@@ -12,6 +14,15 @@ const (
 	defaultTimeout  = 3 * time.Second
 	recvBufferSize  = 4096
 	responseChanBuf = 1
+	// receiveErrorBackoff throttles retries after a UDP read error so a
+	// persistently broken socket (NIC disabled, cable unplugged) doesn't spin
+	// the receive loop at 100% CPU instead of just waiting for it to recover.
+	receiveErrorBackoff = 250 * time.Millisecond
+	// maxConcurrentRequestsPerNetwork bounds simultaneous in-flight requests
+	// well under the 256-value invoke-ID space (a protocol-mandated 1-byte
+	// field), so nextInvokeID never has to wait for an ID to free up in
+	// practice — this is a backstop, not the primary throttle.
+	maxConcurrentRequestsPerNetwork = 200
 )
 
 // COVNotification is received when a device pushes a change-of-value update.
@@ -39,7 +50,14 @@ type Routing struct {
 
 // pending tracks an outstanding confirmed request.
 type pending struct {
-	ch chan []byte // receives the raw APDU response (Complex-ACK, Simple-ACK, or Error)
+	ch    chan []byte // receives the raw APDU response (Complex-ACK, Simple-ACK, or Error)
+	addr  *net.UDPAddr
+	route *Routing
+
+	// segmentation reassembly state, used only when the response arrives as
+	// a segmented Complex-ACK. segs maps sequence number -> that segment's
+	// payload (apdu[4:]); nil/empty until the first segment is received.
+	segs map[byte][]byte
 }
 
 // Client is a BACnet/IP client bound to a local UDP port.
@@ -51,6 +69,7 @@ type Client struct {
 	mu       sync.Mutex
 	invoke   byte
 	inflight map[byte]*pending
+	reqSem   chan struct{} // bounds concurrent in-flight requests; see maxConcurrentRequestsPerNetwork
 
 	covMu       sync.RWMutex
 	covHandlers map[uint32]func(COVNotification) // keyed by process ID
@@ -82,6 +101,7 @@ func NewClient(localPort int) (*Client, error) {
 		conn:        conn,
 		timeout:     defaultTimeout,
 		inflight:    make(map[byte]*pending),
+		reqSem:      make(chan struct{}, maxConcurrentRequestsPerNetwork),
 		covHandlers: make(map[uint32]func(COVNotification)),
 		done:        make(chan struct{}),
 	}
@@ -170,16 +190,18 @@ func (c *Client) RegisterWithBBMD(ctx context.Context, bbmd *net.UDPAddr, ttlSec
 // Returns the raw response APDU (starting from PDU type byte).
 // route: pass nil for direct BACnet/IP devices; non-nil routes through a BACnet router.
 func (c *Client) Request(ctx context.Context, addr *net.UDPAddr, apdu []byte, route *Routing) ([]byte, error) {
-	invokeID := c.nextInvokeID()
+	select {
+	case c.reqSem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-c.reqSem }()
+
+	p := &pending{ch: make(chan []byte, responseChanBuf), addr: addr, route: route}
+	invokeID := c.reserveInvokeID(p)
 
 	// Patch the invoke ID into the APDU (byte 2 of a confirmed request header).
 	apdu[2] = invokeID
-
-	p := &pending{ch: make(chan []byte, responseChanBuf)}
-
-	c.mu.Lock()
-	c.inflight[invokeID] = p
-	c.mu.Unlock()
 
 	defer func() {
 		c.mu.Lock()
@@ -231,18 +253,34 @@ func (c *Client) UnregisterCOVHandler(processID uint32) {
 
 // ---- Internal ----
 
-func (c *Client) nextInvokeID() byte {
+// reserveInvokeID finds an invoke ID not currently in use by an in-flight
+// request and atomically registers p under it in c.inflight, all under a
+// single lock acquisition — allocating the ID and registering it as separate
+// locked sections would leave a window where two concurrent callers could
+// both claim the same free ID before either registered it. The invoke ID
+// space is a protocol-mandated single byte (256 values), so a blind
+// wrapping counter also risks reusing an ID still awaiting its original
+// response, silently misrouting the late reply; reqSem keeps concurrent
+// in-flight requests well under 256, so the scan loop below is not expected
+// to spin in practice.
+func (c *Client) reserveInvokeID(p *pending) byte {
 	c.mu.Lock()
-	id := c.invoke
-	c.invoke++
-	c.mu.Unlock()
-	return id
+	defer c.mu.Unlock()
+	for {
+		id := c.invoke
+		c.invoke++
+		if _, busy := c.inflight[id]; !busy {
+			c.inflight[id] = p
+			return id
+		}
+	}
 }
 
 func (c *Client) receiveLoop() {
 	defer c.wg.Done()
 	buf := make([]byte, recvBufferSize)
 
+	var consecutiveErrs int
 	for {
 		n, from, err := c.conn.ReadFromUDP(buf)
 		if err != nil {
@@ -250,12 +288,21 @@ func (c *Client) receiveLoop() {
 			case <-c.done:
 				return
 			default:
-				continue
 			}
+			consecutiveErrs++
+			// Log on the first failure and then periodically, not on every
+			// retry, so a persistently broken socket is visible in the logs
+			// without flooding them.
+			if consecutiveErrs == 1 || consecutiveErrs%50 == 0 {
+				log.Printf("bacnet: UDP read error (consecutive=%d): %v", consecutiveErrs, err)
+			}
+			time.Sleep(receiveErrorBackoff)
+			continue
 		}
+		consecutiveErrs = 0
 		raw := make([]byte, n)
 		copy(raw, buf[:n])
-		go c.dispatch(raw, from)
+		safeguard.Go("bacnet.dispatch", func() { c.dispatch(raw, from) })
 	}
 }
 
@@ -305,11 +352,16 @@ func (c *Client) dispatch(raw []byte, from *net.UDPAddr) {
 		c.mu.Lock()
 		p := c.inflight[invokeID]
 		c.mu.Unlock()
-		if p != nil {
-			select {
-			case p.ch <- apdu:
-			default:
-			}
+		if p == nil {
+			return
+		}
+		if pduType == PDUComplexACK && apdu[0]&pduSegMask != 0 {
+			c.handleSegment(p, invokeID, apdu)
+			return
+		}
+		select {
+		case p.ch <- apdu:
+		default:
 		}
 
 	case PDUUnconfirmedRequest:
@@ -350,6 +402,68 @@ func (c *Client) dispatch(raw []byte, from *net.UDPAddr) {
 func (c *Client) sendSimpleACK(addr *net.UDPAddr, invokeID byte, service byte) {
 	apdu := []byte{PDUSimpleACK, invokeID, service}
 	_ = c.Send(addr, UnicastPacket(apdu, false))
+}
+
+// handleSegment accumulates one segment of a segmented Complex-ACK response
+// and, once the final segment (MOR=0) arrives, reassembles the full APDU and
+// delivers it to p.ch exactly as a non-segmented Complex-ACK would be. Each
+// received segment is acknowledged individually (window size 1) so the
+// sender proceeds strictly sequentially.
+func (c *Client) handleSegment(p *pending, invokeID byte, apdu []byte) {
+	if len(apdu) < 4 {
+		return
+	}
+	seq := apdu[2]
+	payload := append([]byte(nil), apdu[4:]...)
+
+	c.mu.Lock()
+	if p.segs == nil {
+		p.segs = make(map[byte][]byte)
+	}
+	p.segs[seq] = payload
+	segs := p.segs
+	c.mu.Unlock()
+
+	c.sendSegmentACK(p.addr, invokeID, seq, 1, p.route)
+
+	if apdu[0]&pduMORMask != 0 {
+		return // more segments still to come
+	}
+
+	reassembled := make([]byte, 0, len(segs)*len(payload))
+	for i := byte(0); ; i++ {
+		seg, ok := segs[i]
+		if !ok {
+			break
+		}
+		reassembled = append(reassembled, seg...)
+		if i == seq {
+			break
+		}
+	}
+
+	full := make([]byte, 0, 2+len(reassembled))
+	full = append(full, PDUComplexACK, invokeID)
+	full = append(full, reassembled...)
+
+	select {
+	case p.ch <- full:
+	default:
+	}
+}
+
+// sendSegmentACK sends a Segment-ACK-PDU acknowledging receipt of one
+// segment of a Complex-ACK response. SRV=0 since we are the requesting
+// device acknowledging a response segment from the responding device.
+func (c *Client) sendSegmentACK(addr *net.UDPAddr, invokeID, seq, windowSize byte, route *Routing) {
+	apdu := []byte{PDUSegmentACK, invokeID, seq, windowSize}
+	var pkt []byte
+	if route != nil && len(route.DADR) > 0 {
+		pkt = UnicastPacketRouted(apdu, false, route.DNET, route.DADR)
+	} else {
+		pkt = UnicastPacket(apdu, false)
+	}
+	_ = c.Send(addr, pkt)
 }
 
 func (c *Client) handleCOV(data []byte) {

@@ -27,6 +27,8 @@ export const NODE_SLOTS: Record<string, SlotDefs> = {
   // I/O
   point_read:  { inputs: [], outputs: ['out'] },
   point_write: { inputs: ['in'], outputs: [] },
+  // Point (global setpoint)
+  point: { inputs: ['in'], outputs: ['out'] },
   // Generators
   sine_wave:   { inputs: [], outputs: ['out'] },
   bool_toggle: { inputs: [], outputs: ['out'] },
@@ -36,6 +38,7 @@ const MATH = { label: 'math', headerBg: 'bg-sky-600', headerText: 'text-white' }
 const LOGIC = { label: 'logic', headerBg: 'bg-violet-600', headerText: 'text-white' }
 const IO = { label: 'i/o', headerBg: 'bg-emerald-600', headerText: 'text-white' }
 const GEN = { label: 'gen', headerBg: 'bg-orange-500', headerText: 'text-white' }
+const POINT = { label: 'point', headerBg: 'bg-indigo-600', headerText: 'text-white' }
 const UNKNOWN = { label: '?', headerBg: 'bg-gray-500', headerText: 'text-white' }
 
 export const NODE_CATEGORY: Record<string, NodeCategory> = {
@@ -44,7 +47,11 @@ export const NODE_CATEGORY: Record<string, NodeCategory> = {
   and: LOGIC, or: LOGIC, not: LOGIC, compare: LOGIC, switch: LOGIC,
   point_read: IO, point_write: IO,
   sine_wave: GEN, bool_toggle: GEN,
+  point: POINT,
 }
+
+// Nodes whose card shows a config summary row below the header.
+const HAS_CONFIG_ROW = new Set(['point_read', 'point_write', 'point'])
 
 export function getSlots(type: string): SlotDefs {
   return NODE_SLOTS[type] ?? { inputs: ['in'], outputs: ['out'] }
@@ -61,14 +68,16 @@ export const SLOT_H = 26
 export const PAD_V = 6
 export const NODE_W = 220
 
+export function hasConfigRow(type: string): boolean {
+  return HAS_CONFIG_ROW.has(type)
+}
+
 export function nodeHeight(type: string): number {
   const { inputs, outputs } = getSlots(type)
-  const hasConfig = type === 'point_read' || type === 'point_write'
   const rows = Math.max(inputs.length, outputs.length, 1)
-  return HEADER_H + (hasConfig ? CONFIG_H : 0) + PAD_V * 2 + rows * SLOT_H
+  return HEADER_H + (hasConfigRow(type) ? CONFIG_H : 0) + PAD_V * 2 + rows * SLOT_H
 }
 
 export function handleTop(slotIndex: number, type: string): number {
-  const hasConfig = type === 'point_read' || type === 'point_write'
-  return HEADER_H + (hasConfig ? CONFIG_H : 0) + PAD_V + slotIndex * SLOT_H + SLOT_H / 2
+  return HEADER_H + (hasConfigRow(type) ? CONFIG_H : 0) + PAD_V + slotIndex * SLOT_H + SLOT_H / 2
 }

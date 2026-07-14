@@ -6,13 +6,34 @@ import (
 	"bas-supervisor/internal/model"
 	"bas-supervisor/internal/protocol"
 	"bas-supervisor/internal/protocol/bacnet"
+	httpsvc "bas-supervisor/internal/protocol/http"
 	"bas-supervisor/internal/protocol/virtual"
+	"bas-supervisor/internal/store"
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 
 	_ "bas-supervisor/internal/dataflow/nodes"
 )
+
+// internalNetworkPath is the hidden network/device that backs every wire-sheet
+// "point" node — created lazily on first use. It is excluded from all discovery/
+// listing APIs and the Network page; it exists purely so each point node gets a
+// real, fully-functional model.Point (read/write/priority-array/COV/bus
+// semantics identical to any BACnet or HTTP point) without cluttering the
+// user-facing network list.
+const (
+	internalNetworkPath = "/net/internal"
+	internalDevicePath  = internalNetworkPath + "/points"
+)
+
+// IsInternalPath reports whether path belongs to the hidden internal network
+// (or is the network/device path itself). Used by the API layer to filter
+// internal entities out of listing/discovery responses.
+func IsInternalPath(path string) bool {
+	return path == internalNetworkPath || strings.HasPrefix(path, internalNetworkPath+"/")
+}
 
 // networkState holds the live driver for one connected network.
 type networkState struct {
@@ -30,6 +51,7 @@ type Engine struct {
 	bus      *bus.Bus
 	registry *Registry
 	project  *Project
+	store    *store.Store
 
 	mu             sync.RWMutex
 	networkStates  map[string]*networkState
@@ -39,10 +61,20 @@ type Engine struct {
 	sheets    map[string]*dataflow.Sheet
 	executors map[string]*dataflow.Executor
 
+	setpointMu sync.Mutex // guards lazy creation of the global setpoints network/device
+
 	slotPusher func(sheetID string, slots map[string]map[string]any)
 
 	ctx    context.Context
 	cancel context.CancelFunc
+}
+
+// SetStore wires up persistence for entities the engine creates on its own
+// initiative (currently: the hidden global setpoints network/device/points
+// created lazily by EnsurePoint). Optional — if unset, EnsurePoint still works
+// for the lifetime of the process, but the setpoints won't survive a restart.
+func (e *Engine) SetStore(st *store.Store) {
+	e.store = st
 }
 
 func New(b *bus.Bus) *Engine {
@@ -251,6 +283,109 @@ func (e *Engine) RemovePoint(pointPath string) error {
 	return e.restartDevicePoller(devicePath)
 }
 
+// RestartDevicePoller restarts a device's polling goroutines so they pick up
+// changes to its points' scan rates (e.g. after editing a point's
+// definition). No-op if the engine isn't running or the network isn't
+// connected. Other point-definition edits (name, units, props, etc.) need no
+// restart — the poller and protocol drivers read straight from the same
+// *model.Point the registry already holds.
+func (e *Engine) RestartDevicePoller(devicePath string) error {
+	return e.restartDevicePoller(devicePath)
+}
+
+// EnsurePoint returns the path of a wire-sheet point node's dedicated, fully-
+// internal backing point, lazily creating it — and the hidden internal
+// network/device — on first use. key must be a deterministic per-node identity
+// (callers use "sheetID:nodeID" so each node gets its own point, never shared);
+// name is the user-facing label stored on the point for display only. The
+// returned point is a real model.Point — backed by the "virtual" driver, which
+// implements protocol.PriorityController, so it supports a full BACnet-style
+// 16-level priority array (override at a specific priority, release, and the
+// node's continuously-computed "auto" value written at the lowest priority).
+// Implements dataflow.PointRegistrar.
+func (e *Engine) EnsurePoint(key, name string, valueType model.ValueType, enumSet []string, units string) (string, error) {
+	if key == "" {
+		return "", fmt.Errorf("engine: point key is required")
+	}
+	if e.ctx == nil {
+		return "", fmt.Errorf("engine: not started")
+	}
+
+	e.setpointMu.Lock()
+	defer e.setpointMu.Unlock()
+
+	if _, ok := e.registry.Network(internalNetworkPath); !ok {
+		net := &model.Network{
+			Node:     model.Node{ID: model.NewID(), Path: internalNetworkPath, Name: "Internal", Props: map[string]any{}},
+			Protocol: "virtual",
+		}
+		if err := e.AddNetwork(net); err != nil {
+			return "", fmt.Errorf("engine: create internal network: %w", err)
+		}
+		if e.store != nil {
+			_ = e.store.SaveNetwork(net)
+		}
+	}
+
+	if _, ok := e.registry.Device(internalDevicePath); !ok {
+		dev := &model.Device{
+			Node:        model.Node{ID: model.NewID(), Path: internalDevicePath, Name: "Points", Props: map[string]any{}},
+			NetworkPath: internalNetworkPath,
+		}
+		if err := e.AddDevice(dev); err != nil {
+			return "", fmt.Errorf("engine: create internal device: %w", err)
+		}
+		if e.store != nil {
+			_ = e.store.SaveDevice(dev)
+		}
+	}
+
+	ptPath := internalDevicePath + "/" + sanitizeSetpointKey(key)
+	if pt, ok := e.registry.Point(ptPath); ok {
+		if name != "" && pt.Name != name {
+			pt.Name = name
+			if e.store != nil {
+				_ = e.store.SavePoint(pt)
+			}
+		}
+		return pt.Path, nil
+	}
+
+	if name == "" {
+		name = key
+	}
+	pt := &model.Point{
+		Node:       model.Node{ID: model.NewID(), Path: ptPath, Name: name, Props: map[string]any{}},
+		DevicePath: internalDevicePath,
+		ValueType:  valueType,
+		Direction:  model.DirInOut,
+		Units:      units,
+		EnumSet:    enumSet,
+		Enabled:    true,
+	}
+	if err := e.AddPoint(pt); err != nil {
+		return "", fmt.Errorf("engine: create internal point %q: %w", key, err)
+	}
+	if e.store != nil {
+		_ = e.store.SavePoint(pt)
+	}
+	return pt.Path, nil
+}
+
+// sanitizeSetpointKey turns an arbitrary key into a stable, URL-safe path segment.
+func sanitizeSetpointKey(key string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(key) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	return b.String()
+}
+
 // ---- Point I/O ----
 
 func (e *Engine) WritePoint(ctx context.Context, pointPath string, v model.Value) error {
@@ -277,6 +412,39 @@ func (e *Engine) WritePoint(ctx context.Context, pointPath string, v model.Value
 	pt.Update(v)
 	e.bus.PublishAll(pointPath, v)
 	return nil
+}
+
+// PollPointNow performs an immediate, out-of-band read of a single point,
+// independent of its normal scan-rate schedule and Enabled state, and
+// publishes the result exactly like a normal poll tick would. Does not
+// affect the device's offline-backoff timer (see poller.go) — it bypasses
+// the scan-group loop entirely via a direct driver call.
+func (e *Engine) PollPointNow(ctx context.Context, pointPath string) (model.Value, error) {
+	pt, ok := e.registry.Point(pointPath)
+	if !ok {
+		return model.Value{}, fmt.Errorf("engine: point %q not found", pointPath)
+	}
+	net, err := e.registry.NetworkForDevice(pt.DevicePath)
+	if err != nil {
+		return model.Value{}, err
+	}
+	e.mu.RLock()
+	ns := e.networkStates[net.Path]
+	e.mu.RUnlock()
+	if ns == nil {
+		return model.Value{}, fmt.Errorf("engine: network %q not connected", net.Path)
+	}
+	values, err := ns.driver.ReadPoints(ctx, []*model.Point{pt})
+	if err != nil {
+		return model.Value{}, err
+	}
+	if len(values) == 0 {
+		return model.Value{}, fmt.Errorf("engine: no value returned for point %q", pointPath)
+	}
+	v := values[0]
+	pt.Update(v)
+	e.bus.PublishAll(pointPath, v)
+	return v, nil
 }
 
 func (e *Engine) GetPoint(path string) (model.Value, error) {
@@ -502,7 +670,7 @@ func (e *Engine) SetSlotPusher(fn func(sheetID string, slots map[string]map[stri
 // ---- Internal ----
 
 func (e *Engine) connectNetwork(ctx context.Context, n *model.Network) error {
-	driver, err := newDriver(n.Protocol)
+	driver, err := e.newDriver(n.Protocol)
 	if err != nil {
 		return err
 	}
@@ -600,6 +768,8 @@ func (e *Engine) startSheetExecutor(ctx context.Context, s *dataflow.Sheet) erro
 			}
 			return pt.Current.Raw, true
 		},
+		Registrar: e,
+		SheetID:   s.ID,
 	}
 	exec := dataflow.NewExecutor(s.Graph, sc)
 	if e.slotPusher != nil {
@@ -618,12 +788,24 @@ func (e *Engine) startSheetExecutor(ctx context.Context, s *dataflow.Sheet) erro
 	return nil
 }
 
-func newDriver(proto string) (protocol.Driver, error) {
+// newDriver is a method (not a free function) so the virtual driver can be
+// wired to the engine's store for priority-override persistence — see
+// SetStore and virtual.PersistenceStore.
+func (e *Engine) newDriver(proto string) (protocol.Driver, error) {
 	switch proto {
 	case "bacnet-ip":
 		return bacnet.NewDriver(), nil
 	case "virtual":
-		return virtual.NewDriver(), nil
+		// e.store is a *store.Store; pass it through a nil interface unless
+		// it's actually set, since a typed-nil *store.Store inside the
+		// PersistenceStore interface would be non-nil and panic on use.
+		var persist virtual.PersistenceStore
+		if e.store != nil {
+			persist = e.store
+		}
+		return virtual.NewDriver(persist), nil
+	case "http":
+		return httpsvc.NewDriver(), nil
 	default:
 		return nil, fmt.Errorf("engine: unknown protocol %q", proto)
 	}

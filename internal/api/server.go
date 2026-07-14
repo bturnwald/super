@@ -3,6 +3,7 @@ package api
 import (
 	"bas-supervisor/internal/api/ws"
 	"bas-supervisor/internal/bus"
+	"bas-supervisor/internal/diag"
 	"bas-supervisor/internal/engine"
 	"bas-supervisor/internal/store"
 	"context"
@@ -20,7 +21,7 @@ type Server struct {
 }
 
 // NewServer wires up all routes and returns a ready-to-start Server.
-func NewServer(eng *engine.Engine, b *bus.Bus, st *store.Store, addr string) *Server {
+func NewServer(eng *engine.Engine, b *bus.Bus, st *store.Store, diagBuf *diag.RingBuffer, addr string) *Server {
 	hub := ws.NewHub(eng, b)
 	eng.SetSlotPusher(hub.PushSheetSlots)
 
@@ -34,6 +35,12 @@ func NewServer(eng *engine.Engine, b *bus.Bus, st *store.Store, addr string) *Se
 		r.Get("/project", makeGetProject(eng))
 		r.Put("/project", makeUpdateProject(eng, st))
 		r.Post("/project/reset", makeResetProject(eng, st))
+		r.Get("/settings/auto-restart", makeGetAutoRestart(st))
+		r.Put("/settings/auto-restart", makeSetAutoRestart(st))
+
+		// Diagnostics / admin
+		r.Get("/diagnostics/logs", makeGetDiagLogs(diagBuf))
+		r.Get("/diagnostics/status", makeGetDiagStatus(diagBuf))
 
 		// Networks
 		r.Get("/networks", makeListNetworks(eng))
@@ -52,18 +59,25 @@ func NewServer(eng *engine.Engine, b *bus.Bus, st *store.Store, addr string) *Se
 
 		// Points — exact routes before wildcard
 		r.Get("/points", makeListPoints(eng))
-		r.Get("/points/priority", makeReadPriorityArray(eng))  // ?path=/net/dev/pt
-		r.Post("/points/override", makeOverridePoint(eng))     // ?path=/net/dev/pt body:{value,priority}
-		r.Delete("/points/override", makeReleasePoint(eng))    // ?path=/net/dev/pt&priority=N
+		r.Get("/points/priority", makeReadPriorityArray(eng)) // ?path=/net/dev/pt
+		r.Post("/points/override", makeOverridePoint(eng))    // ?path=/net/dev/pt body:{value,priority}
+		r.Delete("/points/override", makeReleasePoint(eng))   // ?path=/net/dev/pt&priority=N
+		r.Post("/points/poll", makeForcePoll(eng))            // ?path=/net/dev/pt — immediate out-of-band read
 		r.Get("/points/*", makeGetPoint(eng))
 		r.Put("/points/*", makeWritePoint(eng, st))
+		r.Patch("/points/*", makeUpdatePoint(eng, st))
 		r.Delete("/points/*", makeRemovePoint(eng, st))
 
-		// Sheets
+		// Sheets — exact routes before wildcard/param routes so chi prefers them
+		r.Get("/sheets/folders", makeListSheetFolders(st))
+		r.Post("/sheets/folders", makeAddSheetFolder(st))
+		r.Put("/sheets/folders/{id}", makeUpdateSheetFolder(st))
+		r.Delete("/sheets/folders/{id}", makeDeleteSheetFolder(eng, st))
 		r.Get("/sheets", makeListSheets(eng))
 		r.Post("/sheets", makeAddSheet(eng, st))
 		r.Get("/sheets/{id}", makeGetSheet(eng))
 		r.Put("/sheets/{id}", makeUpdateSheet(eng, st))
+		r.Put("/sheets/{id}/folder", makeMoveSheet(eng, st))
 		r.Delete("/sheets/{id}", makeRemoveSheet(eng, st))
 
 		// Discovery: ?network=/net/path (defaults to first bacnet-ip network)
@@ -110,7 +124,7 @@ func (s *Server) Start(ctx context.Context) error {
 func corsHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, PUT, PATCH, POST, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)

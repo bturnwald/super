@@ -4,13 +4,17 @@ import (
 	"bas-supervisor/internal/api"
 	"bas-supervisor/internal/bus"
 	"bas-supervisor/internal/dataflow"
+	"bas-supervisor/internal/diag"
 	"bas-supervisor/internal/engine"
 	"bas-supervisor/internal/model"
+	"bas-supervisor/internal/safeguard"
 	"bas-supervisor/internal/store"
+	"bas-supervisor/internal/sysrestart"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -39,9 +43,11 @@ func (p *program) Start(s service.Service) error {
 	p.cancel = cancel
 	go func() {
 		defer close(p.done)
-		if err := run(ctx, p.dataDir, p.addr, p.projectFile); err != nil {
-			log.Printf("supervisor error: %v", err)
-		}
+		safeguard.Try("main.run", func() {
+			if err := run(ctx, p.dataDir, p.addr, p.projectFile); err != nil {
+				log.Printf("supervisor error: %v", err)
+			}
+		})
 	}()
 	return nil
 }
@@ -72,10 +78,19 @@ func main() {
 	}
 
 	svcConfig := &service.Config{
-		Name:        "bas-supervisor",
+		Name:        sysrestart.ServiceName,
 		DisplayName: "BAS Supervisor",
 		Description: "Building Automation System supervisor runtime",
 		Arguments:   []string{"-data", *dataDir, "-addr", *addr},
+		// Auto-restart on crash is on by default at install time. The actual
+		// enabled/disabled state is reconciled against the user's stored
+		// preference every time the service starts — see run() below — so a
+		// toggle flipped in the Settings page takes effect without a reinstall.
+		Option: service.KeyValue{
+			"OnFailure":              "restart",
+			"OnFailureDelayDuration": sysrestart.RestartDelay.String(),
+			"OnFailureResetPeriod":   sysrestart.ResetPeriod,
+		},
 	}
 
 	svc, err := service.New(prg, svcConfig)
@@ -111,6 +126,9 @@ func main() {
 
 // run is the core supervisor logic, shared between service and interactive modes.
 func run(ctx context.Context, dataDir, addr, projectFile string) error {
+	diagBuf := diag.NewRingBuffer(2000)
+	log.SetOutput(io.MultiWriter(os.Stderr, diagBuf))
+
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return fmt.Errorf("create data dir: %w", err)
 	}
@@ -122,8 +140,18 @@ func run(ctx context.Context, dataDir, addr, projectFile string) error {
 	defer st.Close()
 	log.Printf("store opened: %s", dataDir)
 
+	// Reconcile OS-level crash recovery with the user's stored preference
+	// (Settings page toggle) every startup — this is a no-op error when
+	// running interactively / not installed as a Windows service.
+	if !service.Interactive() {
+		if err := sysrestart.SetRecoveryEnabled(sysrestart.ServiceName, sysrestart.Enabled(st)); err != nil {
+			log.Printf("sysrestart: %v", err)
+		}
+	}
+
 	b := bus.New()
 	eng := engine.New(b)
+	eng.SetStore(st)
 
 	if err := loadFromStore(eng, st, projectFile); err != nil {
 		return fmt.Errorf("load config: %w", err)
@@ -131,7 +159,7 @@ func run(ctx context.Context, dataDir, addr, projectFile string) error {
 
 	// Create server first so SetSlotPusher is registered before engine starts
 	// sheet executors — otherwise onWave is never wired up.
-	srv := api.NewServer(eng, b, st, addr)
+	srv := api.NewServer(eng, b, st, diagBuf, addr)
 
 	// History recorder: subscribe to all point updates.
 	go recordHistory(ctx, b, st)
@@ -250,7 +278,7 @@ func seedFromProjectFile(eng *engine.Engine, st *store.Store, path string) error
 			continue
 		}
 		if payload, err := json.Marshal(s); err == nil {
-			_ = st.SaveSheet(s.ID, s.Name, string(payload))
+			_ = st.SaveSheet(s.ID, s.Name, s.FolderID, string(payload))
 		}
 	}
 
@@ -299,10 +327,12 @@ func recordHistory(ctx context.Context, b *bus.Bus, st *store.Store) {
 	for {
 		select {
 		case ev := <-ch:
-			st.RecordValue(ev.Path, model.Value{
-				Raw:       ev.Value.Raw,
-				Timestamp: ev.Value.Timestamp,
-				Status:    ev.Value.Status,
+			safeguard.Try("main.recordHistory.event", func() {
+				st.RecordValue(ev.Path, model.Value{
+					Raw:       ev.Value.Raw,
+					Timestamp: ev.Value.Timestamp,
+					Status:    ev.Value.Status,
+				})
 			})
 		case <-ctx.Done():
 			return

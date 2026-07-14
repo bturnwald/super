@@ -63,9 +63,11 @@ func BroadcastPacket(apdu []byte) []byte {
 // ---- APDU header builders ----
 
 // ConfirmedReqHeader returns the 4-byte APDU header for a confirmed request.
-// max APDU = 1476 bytes (code 5).
+// SA (segmented-response-accepted) is set so devices may reply with a
+// segmented Complex-ACK when the response exceeds our max APDU (1476 bytes,
+// code 5); we accept up to 16 segments. See client.go's segment reassembly.
 func ConfirmedReqHeader(invokeID, service byte) []byte {
-	return []byte{PDUConfirmedRequest, 0x05, invokeID, service}
+	return []byte{PDUConfirmedRequest | pduSAMask, (maxSegmentsAccepted16 << 4) | 0x05, invokeID, service}
 }
 
 // UnconfirmedReqHeader returns the 2-byte APDU header for an unconfirmed request.

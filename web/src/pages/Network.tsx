@@ -1,28 +1,26 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react'
 import {
   Activity, Plus, Trash2, Search, Loader2, AlertCircle,
-  ChevronRight, ChevronDown, Server, RefreshCw, X, Check, Network as NetworkIcon, Pencil,
+  ChevronRight, ChevronDown, Server, RefreshCw, X, Check, Network as NetworkIcon, Pencil, Info,
+  Pause, Play,
 } from 'lucide-react'
 import {
   useNetworks, useAddNetwork, useUpdateNetwork, useRemoveNetwork,
   useDevices, useDevice, useDiscover, useBrowseObjects,
-  useAddDevice, useRemoveDevice, useAddPoint, useRemovePoint, useWritePoint,
-  usePriorityArray, useOverridePoint, useReleasePoint, usePoints,
+  useAddDevice, useRemoveDevice, useAddPoint, useUpdatePoint, useRemovePoint, useWritePoint,
+  usePollPointNow,
+  usePoints,
   objectTypeName, inferPointMeta,
-  type Network, type DeviceSummary, type DiscoveredDevice, type DiscoveredObject,
+  type DiscoveredDevice, type DiscoveredObject, type PointSummary,
   type AddDevicePayload, type AddPointPayload,
 } from '../api/network'
+import { PointCommandMenu } from '../components/PointCommandMenu'
+import { StatusDot } from '../lib/pointStatus'
 
 // ---- Utilities ----
 
 function statusDot(status: number) {
-  const ok = status === 0
-  return (
-    <span
-      className={`inline-block w-2 h-2 rounded-full flex-shrink-0 ${ok ? 'bg-emerald-400' : 'bg-red-400'}`}
-      title={ok ? 'OK' : `Status ${status}`}
-    />
-  )
+  return <StatusDot status={status} />
 }
 
 function fmtVal(v: unknown): string {
@@ -38,6 +36,7 @@ function protocolBadge(protocol: string) {
     'bacnet-sc': 'BACnet/SC',
     'modbus-tcp': 'Modbus TCP',
     'virtual': 'Virtual',
+    'http': 'HTTP/API',
   }
   return labels[protocol] ?? protocol
 }
@@ -50,7 +49,7 @@ interface AddNetworkModalProps {
 
 const PROTOCOLS = [
   { id: 'bacnet-ip', label: 'BACnet/IP', available: true },
-  { id: 'virtual',   label: 'Virtual',   available: true },
+  { id: 'http',      label: 'HTTP/API',  available: true },
   { id: 'bacnet-sc', label: 'BACnet/SC', available: false },
   { id: 'modbus-tcp',label: 'Modbus TCP',available: false },
 ]
@@ -114,7 +113,7 @@ function AddNetworkModal({ onClose }: AddNetworkModalProps) {
               autoFocus
               className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300"
               value={name} onChange={e => setName(e.target.value)} required
-              placeholder={protocol === 'virtual' ? 'Virtual Points' : 'Main Floor BACnet'}
+              placeholder={protocol === 'http' ? 'Weather API' : 'Main Floor BACnet'}
             />
           </label>
 
@@ -138,9 +137,9 @@ function AddNetworkModal({ onClose }: AddNetworkModalProps) {
             </div>
           )}
 
-          {protocol === 'virtual' && (
-            <div className="rounded-md bg-purple-50 border border-purple-100 px-3 py-2 text-xs text-purple-700">
-              Virtual points are memory-backed — no device communication required. Use them as setpoints, intermediate values, or wire sheet inputs/outputs.
+          {protocol === 'http' && (
+            <div className="rounded-md bg-indigo-50 border border-indigo-100 px-3 py-2 text-xs text-indigo-700">
+              HTTP/API networks integrate with 3rd-party REST services. Each device is one service (base URL + auth header); add it after creating the network.
             </div>
           )}
 
@@ -161,15 +160,14 @@ function AddNetworkModal({ onClose }: AddNetworkModalProps) {
   )
 }
 
-// ---- Discover Modal ----
+// ---- Discover Panel (inline, lives in the network's Settings page) ----
 
-interface DiscoverModalProps {
+interface DiscoverPanelProps {
   networkPath: string
-  onClose: () => void
   onAddDevice: (d: DiscoveredDevice) => void
 }
 
-function DiscoverModal({ networkPath, onClose, onAddDevice }: DiscoverModalProps) {
+function DiscoverPanel({ networkPath, onAddDevice }: DiscoverPanelProps) {
   const [tab, setTab] = useState<'scan' | 'manual'>('scan')
   const [run, setRun] = useState(false)
   const { data, isLoading, error, refetch } = useDiscover(networkPath, run)
@@ -199,241 +197,259 @@ function DiscoverModal({ networkPath, onClose, onAddDevice }: DiscoverModalProps
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
-      <div className="bg-white rounded-xl shadow-2xl w-[520px] max-h-[70vh] flex flex-col">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100">
-          <div>
-            <p className="font-semibold text-gray-900 text-sm">Add BACnet Device</p>
-            <p className="text-xs text-gray-400 font-mono mt-0.5">{networkPath}</p>
-          </div>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-700 transition-colors">
-            <X size={16} />
+    <div>
+      {/* Tabs */}
+      <div className="flex border-b border-gray-100">
+        {(['scan', 'manual'] as const).map(t => (
+          <button
+            key={t}
+            type="button"
+            onClick={() => setTab(t)}
+            className={`px-5 py-2.5 text-xs font-medium transition-colors border-b-2 -mb-px ${
+              tab === t
+                ? 'border-blue-500 text-blue-600'
+                : 'border-transparent text-gray-500 hover:text-gray-700'
+            }`}
+          >
+            {t === 'scan' ? 'Scan' : 'Manual Entry'}
           </button>
-        </div>
+        ))}
+      </div>
 
-        {/* Tabs */}
-        <div className="flex border-b border-gray-100">
-          {(['scan', 'manual'] as const).map(t => (
+      {tab === 'scan' && (
+        <>
+          <div className="px-5 py-3 border-b border-gray-100 flex items-center gap-3">
             <button
-              key={t}
-              onClick={() => setTab(t)}
-              className={`px-5 py-2.5 text-xs font-medium transition-colors border-b-2 -mb-px ${
-                tab === t
-                  ? 'border-blue-500 text-blue-600'
-                  : 'border-transparent text-gray-500 hover:text-gray-700'
-              }`}
+              type="button"
+              onClick={() => { setRun(true); refetch() }}
+              disabled={isLoading}
+              className="flex items-center gap-2 text-sm bg-blue-600 text-white px-3 py-1.5 rounded-md hover:bg-blue-700 disabled:opacity-50 transition-colors"
             >
-              {t === 'scan' ? 'Discover' : 'Manual Entry'}
+              {isLoading ? <Loader2 size={13} className="animate-spin" /> : <Search size={13} />}
+              {isLoading ? 'Scanning…' : 'Scan Now'}
             </button>
-          ))}
-        </div>
+            {data && (
+              <span className="text-xs text-gray-400">{data.length} device{data.length !== 1 ? 's' : ''} found</span>
+            )}
+          </div>
 
-        {tab === 'scan' && (
-          <>
-            <div className="px-5 py-3 border-b border-gray-100 flex items-center gap-3">
-              <button
-                onClick={() => { setRun(true); refetch() }}
-                disabled={isLoading}
-                className="flex items-center gap-2 text-sm bg-blue-600 text-white px-3 py-1.5 rounded-md hover:bg-blue-700 disabled:opacity-50 transition-colors"
-              >
-                {isLoading ? <Loader2 size={13} className="animate-spin" /> : <Search size={13} />}
-                {isLoading ? 'Scanning…' : 'Scan Now'}
-              </button>
-              {data && (
-                <span className="text-xs text-gray-400">{data.length} device{data.length !== 1 ? 's' : ''} found</span>
-              )}
-            </div>
-
-            <div className="flex-1 overflow-y-auto">
-              {error && (
-                <div className="flex items-center gap-2 text-red-500 text-xs px-5 py-4">
-                  <AlertCircle size={13} /> {error.message}
-                </div>
-              )}
-              {!run && !data && (
-                <div className="flex flex-col items-center justify-center py-12 text-gray-400">
-                  <Search size={28} className="mb-3 opacity-40" />
-                  <p className="text-sm">Click Scan Now to discover devices</p>
-                  <p className="text-xs mt-1 text-gray-300">Device must be on port 47808 to respond to broadcast</p>
-                </div>
-              )}
-              {data && data.length === 0 && (
-                <div className="flex flex-col items-center justify-center py-12 text-gray-400">
-                  <p className="text-sm">No devices found</p>
-                  <p className="text-xs mt-1">Check reachability, or use the Manual Entry tab</p>
-                </div>
-              )}
-              {data && data.length > 0 && (
-                <table className="w-full text-xs">
-                  <thead className="bg-gray-50 border-b border-gray-100">
-                    <tr>
-                      <th className="text-left px-5 py-2 text-gray-500 font-medium">Instance</th>
-                      <th className="text-left px-3 py-2 text-gray-500 font-medium">Host</th>
-                      <th className="text-left px-3 py-2 text-gray-500 font-medium">Port</th>
-                      <th className="text-left px-3 py-2 text-gray-500 font-medium">Vendor</th>
-                      <th className="w-16" />
+          <div className="max-h-80 overflow-y-auto">
+            {error && (
+              <div className="flex items-center gap-2 text-red-500 text-xs px-5 py-4">
+                <AlertCircle size={13} /> {error.message}
+              </div>
+            )}
+            {!run && !data && (
+              <div className="flex flex-col items-center justify-center py-12 text-gray-400">
+                <Search size={28} className="mb-3 opacity-40" />
+                <p className="text-sm">Click Scan Now to discover devices</p>
+                <p className="text-xs mt-1 text-gray-300">Device must be on port 47808 to respond to broadcast</p>
+              </div>
+            )}
+            {data && data.length === 0 && (
+              <div className="flex flex-col items-center justify-center py-12 text-gray-400">
+                <p className="text-sm">No devices found</p>
+                <p className="text-xs mt-1">Check reachability, or use the Manual Entry tab</p>
+              </div>
+            )}
+            {data && data.length > 0 && (
+              <table className="w-full text-xs">
+                <thead className="bg-gray-50 border-b border-gray-100">
+                  <tr>
+                    <th className="text-left px-5 py-2 text-gray-500 font-medium">Instance</th>
+                    <th className="text-left px-3 py-2 text-gray-500 font-medium">Host</th>
+                    <th className="text-left px-3 py-2 text-gray-500 font-medium">Port</th>
+                    <th className="text-left px-3 py-2 text-gray-500 font-medium">Vendor</th>
+                    <th className="w-16" />
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-50">
+                  {data.map(d => (
+                    <tr key={`${d.host}:${d.device_instance}`} className="hover:bg-blue-50 group">
+                      <td className="px-5 py-2.5 font-mono text-gray-800">{d.device_instance}</td>
+                      <td className="px-3 py-2.5 font-mono text-gray-600">{d.host}</td>
+                      <td className="px-3 py-2.5 font-mono text-gray-600">{d.port}</td>
+                      <td className="px-3 py-2.5 text-gray-500">{d.vendor_id}</td>
+                      <td className="px-3 py-2.5 text-right">
+                        <button
+                          onClick={() => onAddDevice(d)}
+                          className="opacity-0 group-hover:opacity-100 text-blue-600 hover:text-blue-800 font-medium transition-opacity flex items-center gap-1 ml-auto"
+                        >
+                          <Plus size={12} /> Add
+                        </button>
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-50">
-                    {data.map(d => (
-                      <tr key={`${d.host}:${d.device_instance}`} className="hover:bg-blue-50 group">
-                        <td className="px-5 py-2.5 font-mono text-gray-800">{d.device_instance}</td>
-                        <td className="px-3 py-2.5 font-mono text-gray-600">{d.host}</td>
-                        <td className="px-3 py-2.5 font-mono text-gray-600">{d.port}</td>
-                        <td className="px-3 py-2.5 text-gray-500">{d.vendor_id}</td>
-                        <td className="px-3 py-2.5 text-right">
-                          <button
-                            onClick={() => onAddDevice(d)}
-                            className="opacity-0 group-hover:opacity-100 text-blue-600 hover:text-blue-800 font-medium transition-opacity flex items-center gap-1 ml-auto"
-                          >
-                            <Plus size={12} /> Add
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          </>
-        )}
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </>
+      )}
 
-        {tab === 'manual' && (
-          <form onSubmit={submitManual} className="flex flex-col flex-1">
-            <div className="px-5 py-4 space-y-3 flex-1">
-              <p className="text-xs text-gray-400">
-                Enter the device address directly. Use this when the device is on a different port or doesn't respond to broadcast discovery.
-              </p>
-              <div className="grid grid-cols-2 gap-3">
-                <label className="block col-span-2">
-                  <span className="text-xs text-gray-500">Host / IP Address <span className="text-gray-300">(router address for routed devices)</span></span>
+      {tab === 'manual' && (
+        <form onSubmit={submitManual} className="flex flex-col">
+          <div className="px-5 py-4 space-y-3">
+            <p className="text-xs text-gray-400">
+              Enter the device address directly. Use this when the device is on a different port or doesn't respond to broadcast discovery.
+            </p>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block col-span-2">
+                <span className="text-xs text-gray-500">Host / IP Address <span className="text-gray-300">(router address for routed devices)</span></span>
+                <input
+                  className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300"
+                  value={manualHost}
+                  onChange={e => setManualHost(e.target.value)}
+                  placeholder="127.0.0.1"
+                  required
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs text-gray-500">UDP Port</span>
+                <input
+                  type="number"
+                  className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300"
+                  value={manualPort}
+                  onChange={e => setManualPort(e.target.value)}
+                  required
+                />
+              </label>
+              <label className="block">
+                <span className="text-xs text-gray-500">Device Instance</span>
+                <input
+                  type="number"
+                  className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300"
+                  value={manualInstance}
+                  onChange={e => setManualInstance(e.target.value)}
+                  required
+                />
+              </label>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowRouting(r => !r)}
+              className="text-xs text-blue-500 hover:text-blue-700 transition-colors"
+            >
+              {showRouting ? '▾ Hide routing options' : '▸ Routed device (MS/TP, Ethernet, etc.)'}
+            </button>
+            {showRouting && (
+              <div className="grid grid-cols-2 gap-3 border border-blue-100 rounded-lg p-3 bg-blue-50">
+                <p className="col-span-2 text-xs text-blue-600">
+                  For devices behind a BACnet router. Enter the router&apos;s IP above, then specify the destination network and device MAC on that sub-network.
+                </p>
+                <label className="block">
+                  <span className="text-xs text-gray-500">Network Number (DNET)</span>
                   <input
-                    autoFocus
-                    className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300"
-                    value={manualHost}
-                    onChange={e => setManualHost(e.target.value)}
-                    placeholder="127.0.0.1"
-                    required
+                    type="number"
+                    className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300 bg-white"
+                    value={manualNetwork}
+                    onChange={e => setManualNetwork(e.target.value)}
+                    placeholder="5"
                   />
                 </label>
                 <label className="block">
-                  <span className="text-xs text-gray-500">UDP Port</span>
+                  <span className="text-xs text-gray-500">Device MAC (hex)</span>
                   <input
-                    type="number"
-                    className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300"
-                    value={manualPort}
-                    onChange={e => setManualPort(e.target.value)}
-                    required
-                  />
-                </label>
-                <label className="block">
-                  <span className="text-xs text-gray-500">Device Instance</span>
-                  <input
-                    type="number"
-                    className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300"
-                    value={manualInstance}
-                    onChange={e => setManualInstance(e.target.value)}
-                    required
+                    className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300 bg-white"
+                    value={manualMac}
+                    onChange={e => setManualMac(e.target.value)}
+                    placeholder="03"
                   />
                 </label>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowRouting(r => !r)}
-                className="text-xs text-blue-500 hover:text-blue-700 transition-colors"
-              >
-                {showRouting ? '▾ Hide routing options' : '▸ Routed device (MS/TP, Ethernet, etc.)'}
-              </button>
-              {showRouting && (
-                <div className="grid grid-cols-2 gap-3 border border-blue-100 rounded-lg p-3 bg-blue-50">
-                  <p className="col-span-2 text-xs text-blue-600">
-                    For devices behind a BACnet router. Enter the router&apos;s IP above, then specify the destination network and device MAC on that sub-network.
-                  </p>
-                  <label className="block">
-                    <span className="text-xs text-gray-500">Network Number (DNET)</span>
-                    <input
-                      type="number"
-                      className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300 bg-white"
-                      value={manualNetwork}
-                      onChange={e => setManualNetwork(e.target.value)}
-                      placeholder="5"
-                    />
-                  </label>
-                  <label className="block">
-                    <span className="text-xs text-gray-500">Device MAC (hex)</span>
-                    <input
-                      className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300 bg-white"
-                      value={manualMac}
-                      onChange={e => setManualMac(e.target.value)}
-                      placeholder="03"
-                    />
-                  </label>
-                </div>
-              )}
-            </div>
-            <div className="flex justify-end gap-2 px-5 py-3 border-t border-gray-100">
-              <button type="button" onClick={onClose} className="text-sm px-3 py-1.5 text-gray-600 hover:text-gray-900 rounded-md hover:bg-gray-100 transition-colors">
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="flex items-center gap-1.5 text-sm bg-blue-600 text-white px-4 py-1.5 rounded-md hover:bg-blue-700 transition-colors"
-              >
-                <Plus size={13} /> Add Device
-              </button>
-            </div>
-          </form>
-        )}
-      </div>
+            )}
+          </div>
+          <div className="flex justify-end gap-2 px-5 py-3 border-t border-gray-100">
+            <button
+              type="submit"
+              className="flex items-center gap-1.5 text-sm bg-blue-600 text-white px-4 py-1.5 rounded-md hover:bg-blue-700 transition-colors"
+            >
+              <Plus size={13} /> Add Device
+            </button>
+          </div>
+        </form>
+      )}
     </div>
   )
 }
 
-// ---- Add Virtual Device Modal ----
+// ---- Add HTTP Service Device Modal ----
 
-interface AddVirtualDeviceModalProps {
+interface AddHttpDeviceModalProps {
   networkPath: string
   onClose: () => void
 }
 
-function AddVirtualDeviceModal({ networkPath, onClose }: AddVirtualDeviceModalProps) {
-  const [name, setName] = useState('Virtual Points')
+function AddHttpDeviceModal({ networkPath, onClose }: AddHttpDeviceModalProps) {
+  const [name, setName] = useState('')
+  const [baseUrl, setBaseUrl] = useState('')
+  const [authHeader, setAuthHeader] = useState('')
+  const [authValue, setAuthValue] = useState('')
   const { mutate, isPending, error } = useAddDevice()
 
   function submit(e: React.FormEvent) {
     e.preventDefault()
+    const props: Record<string, unknown> = { base_url: baseUrl.trim() }
+    if (authHeader.trim()) {
+      props.auth_header = authHeader.trim()
+      props.auth_value = authValue.trim()
+    }
     const payload: AddDevicePayload = {
       name: name.trim(),
       network_path: networkPath,
-      props: {},
+      props,
     }
     mutate(payload, { onSuccess: onClose })
   }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
-      <form onSubmit={submit} className="bg-white rounded-xl shadow-2xl w-[400px] flex flex-col">
+      <form onSubmit={submit} className="bg-white rounded-xl shadow-2xl w-[440px] flex flex-col">
         <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100">
-          <p className="font-semibold text-gray-900 text-sm">Add Virtual Device</p>
+          <p className="font-semibold text-gray-900 text-sm">Add Service</p>
           <button type="button" onClick={onClose} className="text-gray-400 hover:text-gray-700"><X size={16} /></button>
         </div>
         <div className="px-5 py-4 space-y-3">
-          <p className="text-xs text-gray-400">A virtual device is a container for virtual points. You can create multiple to organise points by function.</p>
+          <p className="text-xs text-gray-400">A service is one external API. Add points to it for each field you want to pull or push.</p>
           <label className="block">
             <span className="text-xs text-gray-500">Name</span>
             <input
               autoFocus
               className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300"
-              value={name} onChange={e => setName(e.target.value)} required placeholder="Setpoints"
+              value={name} onChange={e => setName(e.target.value)} required placeholder="Weather Service"
             />
           </label>
+          <label className="block">
+            <span className="text-xs text-gray-500">Base URL</span>
+            <input
+              type="url"
+              className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300"
+              value={baseUrl} onChange={e => setBaseUrl(e.target.value)} required placeholder="https://api.example.com"
+            />
+          </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="text-xs text-gray-500">Auth Header <span className="text-gray-300">(optional)</span></span>
+              <input
+                className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300"
+                value={authHeader} onChange={e => setAuthHeader(e.target.value)} placeholder="Authorization"
+              />
+            </label>
+            <label className="block">
+              <span className="text-xs text-gray-500">Header Value</span>
+              <input
+                className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300"
+                value={authValue} onChange={e => setAuthValue(e.target.value)} placeholder="Bearer …" disabled={!authHeader.trim()}
+              />
+            </label>
+          </div>
           {error && <p className="text-xs text-red-500 flex items-center gap-1"><AlertCircle size={12} /> {error.message}</p>}
         </div>
         <div className="flex justify-end gap-2 px-5 py-3 border-t border-gray-100">
           <button type="button" onClick={onClose} className="text-sm px-3 py-1.5 text-gray-600 hover:text-gray-900 rounded-md hover:bg-gray-100 transition-colors">Cancel</button>
-          <button type="submit" disabled={isPending} className="flex items-center gap-1.5 text-sm bg-purple-600 text-white px-4 py-1.5 rounded-md hover:bg-purple-700 disabled:opacity-50 transition-colors">
+          <button type="submit" disabled={isPending} className="flex items-center gap-1.5 text-sm bg-indigo-600 text-white px-4 py-1.5 rounded-md hover:bg-indigo-700 disabled:opacity-50 transition-colors">
             {isPending ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
-            Add Device
+            Add Service
           </button>
         </div>
       </form>
@@ -531,29 +547,40 @@ function AddDeviceForm({ discovered, networkPath, onClose }: AddDeviceFormProps)
 
 // ---- Add Point Modal ----
 
-interface AddPointModalProps {
+interface PointModalProps {
   devicePath: string
-  isVirtual?: boolean
+  protocol?: string
+  editing?: PointSummary
   onClose: () => void
 }
 
-function AddPointModal({ devicePath, isVirtual = false, onClose }: AddPointModalProps) {
+function PointModal({ devicePath, protocol = 'bacnet-ip', editing, onClose }: PointModalProps) {
+  const isVirtual = protocol !== 'bacnet-ip'
+  const isHttp = protocol === 'http'
+  const isEditing = !!editing
   const [selected, setSelected] = useState<DiscoveredObject | null>(null)
-  const [name, setName] = useState('')
-  const [units, setUnits] = useState('')
-  const [valueType, setValueType] = useState('float')
-  const [direction, setDirection] = useState(isVirtual ? 'inout' : 'in')
-  const [scanRate, setScanRate] = useState(isVirtual ? '1000' : '5000')
+  const [name, setName] = useState(editing?.name ?? '')
+  const [units, setUnits] = useState(editing?.units ?? '')
+  const [valueType, setValueType] = useState(editing?.value_type ?? 'float')
+  const [direction, setDirection] = useState(editing?.direction ?? (protocol === 'virtual' ? 'inout' : 'in'))
+  const [scanRate, setScanRate] = useState(
+    editing ? String(editing.scan_rate_ms) : protocol === 'bacnet-ip' ? '5000' : protocol === 'http' ? '10000' : '1000',
+  )
   const [initialValue, setInitialValue] = useState('')
-  const [webhookUrl, setWebhookUrl] = useState('')
-  const [jsonPath, setJsonPath] = useState('')
-  const [browsing, setBrowsing] = useState(!isVirtual)
+  const [httpPath, setHttpPath] = useState(String(editing?.props?.path ?? ''))
+  const [jsonPath, setJsonPath] = useState(String(editing?.props?.json_path ?? ''))
+  const [writeMethod, setWriteMethod] = useState(String(editing?.props?.write_method ?? 'POST'))
+  const [writeTemplate, setWriteTemplate] = useState(String(editing?.props?.write_template ?? ''))
+  const [browsing, setBrowsing] = useState(!isVirtual && !isEditing)
 
   const { data: objects, isLoading: browseLoading, error: browseError } = useBrowseObjects(devicePath, browsing && !isVirtual)
-  const { mutate, isPending, error: addError } = useAddPoint(devicePath)
+  const { mutate: addPoint, isPending: addPending, error: addError } = useAddPoint(devicePath)
+  const { mutate: updatePoint, isPending: updatePending, error: updateError } = useUpdatePoint()
+  const isPending = isEditing ? updatePending : addPending
+  const submitError = isEditing ? updateError : addError
 
-  // For virtual, we go straight to config step
-  const showConfig = isVirtual || selected !== null
+  // For virtual/http/editing, we go straight to config step
+  const showConfig = isVirtual || isEditing || selected !== null
 
   function pickObject(obj: DiscoveredObject) {
     const meta = inferPointMeta(obj.type)
@@ -566,38 +593,51 @@ function AddPointModal({ devicePath, isVirtual = false, onClose }: AddPointModal
 
   function submit(e: React.FormEvent) {
     e.preventDefault()
-    const props: Record<string, unknown> = {}
+    const props: Record<string, unknown> = isEditing ? { ...editing!.props } : {}
     if (selected) {
       props.object_type = selected.type
       props.object_instance = selected.instance
     }
-    // Parse initial value for virtual points
+    // Parse initial value for virtual/http points (create only)
     let parsedInitial: unknown = undefined
-    if (isVirtual && initialValue.trim() !== '') {
+    if (!isEditing && isVirtual && initialValue.trim() !== '') {
       if (valueType === 'float') parsedInitial = parseFloat(initialValue)
       else if (valueType === 'bool') parsedInitial = initialValue.toLowerCase() === 'true'
       else parsedInitial = initialValue
     }
     if (parsedInitial !== undefined) props.initial_value = parsedInitial
-    if (isVirtual && webhookUrl.trim()) {
-      props.webhook_url = webhookUrl.trim()
+    if (isHttp) {
+      if (httpPath.trim()) props.path = httpPath.trim()
+      else delete props.path
       if (jsonPath.trim()) props.json_path = jsonPath.trim()
+      else delete props.json_path
+      if (direction !== 'in') {
+        if (writeMethod !== 'POST') props.write_method = writeMethod
+        else delete props.write_method
+        if (writeTemplate.trim()) props.write_template = writeTemplate.trim()
+        else delete props.write_template
+      } else {
+        delete props.write_method
+        delete props.write_template
+      }
     }
-
-    const effectiveDirection = (isVirtual && webhookUrl.trim()) ? 'in' : direction
-    const effectiveScanRate = (isVirtual && webhookUrl.trim() && parseInt(scanRate, 10) === 0)
-      ? 5000
-      : parseInt(scanRate, 10)
 
     const payload: AddPointPayload = {
       name,
       value_type: valueType,
-      direction: effectiveDirection,
+      direction,
       units: units || undefined,
-      scan_rate_ms: effectiveScanRate,
+      scan_rate_ms: parseInt(scanRate, 10),
       props,
     }
-    mutate(payload, { onSuccess: onClose })
+    if (isEditing) {
+      // Carry forward the current enabled state — this form has no enabled
+      // checkbox (that's the quick-toggle button in the table), so omitting
+      // it here would otherwise reset the point to disabled on every save.
+      updatePoint({ path: editing!.path, ...payload, enabled: editing!.enabled }, { onSuccess: onClose })
+    } else {
+      addPoint(payload, { onSuccess: onClose })
+    }
   }
 
   return (
@@ -605,8 +645,8 @@ function AddPointModal({ devicePath, isVirtual = false, onClose }: AddPointModal
       <div className="bg-white rounded-xl shadow-2xl w-[560px] max-h-[80vh] flex flex-col">
         <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100">
           <div>
-            <p className="font-semibold text-gray-900 text-sm">Add Point</p>
-            <p className="text-xs text-gray-400 font-mono mt-0.5">{devicePath}</p>
+            <p className="font-semibold text-gray-900 text-sm">{isEditing ? 'Edit Point' : 'Add Point'}</p>
+            <p className="text-xs text-gray-400 font-mono mt-0.5">{isEditing ? editing!.path : devicePath}</p>
           </div>
           <button onClick={onClose} className="text-gray-400 hover:text-gray-700">
             <X size={16} />
@@ -674,13 +714,6 @@ function AddPointModal({ devicePath, isVirtual = false, onClose }: AddPointModal
                 </div>
               </div>
             )}
-            {isVirtual && (
-              <div className="px-5 pt-3">
-                <div className="flex items-center gap-1.5 bg-purple-50 rounded-md px-3 py-2 text-xs text-purple-700">
-                  Virtual point — memory-backed, no device required
-                </div>
-              </div>
-            )}
 
             <div className="px-5 py-4 space-y-3 flex-1">
               <div className="grid grid-cols-2 gap-3">
@@ -735,41 +768,62 @@ function AddPointModal({ devicePath, isVirtual = false, onClose }: AddPointModal
                 </label>
               )}
 
-              {isVirtual && (
+              {isHttp && (
                 <div className="space-y-2 pt-1 border-t border-gray-100">
-                  <p className="text-xs text-gray-400 pt-1">Webhook — poll an HTTP endpoint on each scan tick</p>
-                  <label className="block">
-                    <span className="text-xs text-gray-500">Webhook URL <span className="text-gray-300">(optional)</span></span>
-                    <input
-                      type="url"
-                      className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300"
-                      value={webhookUrl} onChange={e => setWebhookUrl(e.target.value)}
-                      placeholder="http://sensor-api/temperature"
-                    />
-                  </label>
-                  {webhookUrl.trim() && (
+                  <p className="text-xs text-gray-400 pt-1">Appended to the service&apos;s base URL. GET-polled on each scan tick.</p>
+                  <div className="grid grid-cols-2 gap-3">
                     <label className="block">
-                      <span className="text-xs text-gray-500">JSON Path <span className="text-gray-300">(e.g. data.temperature)</span></span>
+                      <span className="text-xs text-gray-500">Path</span>
+                      <input
+                        className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300"
+                        value={httpPath} onChange={e => setHttpPath(e.target.value)}
+                        placeholder="/v1/sensors/123"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="text-xs text-gray-500">JSON Path <span className="text-gray-300">(optional)</span></span>
                       <input
                         className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300"
                         value={jsonPath} onChange={e => setJsonPath(e.target.value)}
                         placeholder="data.temperature"
                       />
                     </label>
+                  </div>
+                  {direction !== 'in' && (
+                    <>
+                      <p className="text-xs text-gray-400 pt-1">Push — sent to the same path on write</p>
+                      <div className="grid grid-cols-2 gap-3">
+                        <label className="block">
+                          <span className="text-xs text-gray-500">Write Method</span>
+                          <select className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300 bg-white" value={writeMethod} onChange={e => setWriteMethod(e.target.value)}>
+                            <option value="POST">POST</option>
+                            <option value="PUT">PUT</option>
+                          </select>
+                        </label>
+                        <label className="block">
+                          <span className="text-xs text-gray-500">Body Template <span className="text-gray-300">(optional, {'{{value}}'})</span></span>
+                          <input
+                            className="mt-1 w-full border border-gray-200 rounded-md px-3 py-1.5 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-300"
+                            value={writeTemplate} onChange={e => setWriteTemplate(e.target.value)}
+                            placeholder='{"setpoint": {{value}}}'
+                          />
+                        </label>
+                      </div>
+                    </>
                   )}
                 </div>
               )}
 
-              {addError && (
-                <p className="text-xs text-red-500 flex items-center gap-1"><AlertCircle size={12} /> {addError.message}</p>
+              {submitError && (
+                <p className="text-xs text-red-500 flex items-center gap-1"><AlertCircle size={12} /> {submitError.message}</p>
               )}
             </div>
 
             <div className="flex justify-end gap-2 px-5 py-3 border-t border-gray-100">
               <button type="button" onClick={onClose} className="text-sm px-3 py-1.5 text-gray-600 hover:text-gray-900 rounded-md hover:bg-gray-100 transition-colors">Cancel</button>
-              <button type="submit" disabled={isPending} className={`flex items-center gap-1.5 text-sm text-white px-4 py-1.5 rounded-md disabled:opacity-50 transition-colors ${isVirtual ? 'bg-purple-600 hover:bg-purple-700' : 'bg-emerald-600 hover:bg-emerald-700'}`}>
-                {isPending ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />}
-                Add Point
+              <button type="submit" disabled={isPending} className={`flex items-center gap-1.5 text-sm text-white px-4 py-1.5 rounded-md disabled:opacity-50 transition-colors ${isHttp ? 'bg-indigo-600 hover:bg-indigo-700' : isVirtual ? 'bg-purple-600 hover:bg-purple-700' : 'bg-emerald-600 hover:bg-emerald-700'}`}>
+                {isPending ? <Loader2 size={13} className="animate-spin" /> : isEditing ? <Check size={13} /> : <Plus size={13} />}
+                {isEditing ? 'Save Changes' : 'Add Point'}
               </button>
             </div>
           </form>
@@ -786,11 +840,39 @@ interface BbmdEntry {
   ttl: number
 }
 
-interface NetworkConfigProps {
-  path: string
+interface CollapsibleSectionProps {
+  title: string
+  defaultOpen?: boolean
+  badge?: React.ReactNode
+  children: React.ReactNode
 }
 
-function NetworkConfig({ path }: NetworkConfigProps) {
+function CollapsibleSection({ title, defaultOpen = true, badge, children }: CollapsibleSectionProps) {
+  const [open, setOpen] = useState(defaultOpen)
+  return (
+    <section className="bg-white rounded-lg border border-gray-200 overflow-hidden">
+      <button
+        type="button"
+        onClick={() => setOpen(o => !o)}
+        className="w-full flex items-center justify-between px-4 py-3 hover:bg-gray-50 transition-colors"
+      >
+        <span className="flex items-center gap-2 text-xs font-semibold text-gray-500 uppercase tracking-wider">
+          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          {title}
+        </span>
+        {badge}
+      </button>
+      {open && <div className="border-t border-gray-100">{children}</div>}
+    </section>
+  )
+}
+
+interface NetworkConfigProps {
+  path: string
+  onAddDevice: (d: DiscoveredDevice) => void
+}
+
+function NetworkConfig({ path, onAddDevice }: NetworkConfigProps) {
   const { data: networks } = useNetworks()
   const net = networks?.find(n => n.path === path)
   const { mutate: updateNetwork, isPending, error, isSuccess } = useUpdateNetwork()
@@ -850,16 +932,17 @@ function NetworkConfig({ path }: NetworkConfigProps) {
 
   function save(e: React.FormEvent) {
     e.preventDefault()
-    const props: Record<string, unknown> = {
-      port: parseInt(port, 10) || 47808,
+    const props: Record<string, unknown> = {}
+    if (net?.protocol === 'bacnet-ip') {
+      props.port = parseInt(port, 10) || 47808
+      if (iface.trim()) props.iface = iface.trim()
+      if (broadcast.trim()) props.broadcast = broadcast.trim()
+      if (fdEnabled && fdAddr.trim()) {
+        props.fd_addr = fdAddr.trim()
+        props.fd_ttl = parseInt(fdTtl, 10) || 60
+      }
+      if (bbmds.length > 0) props.bbmds = bbmds
     }
-    if (iface.trim()) props.iface = iface.trim()
-    if (broadcast.trim()) props.broadcast = broadcast.trim()
-    if (fdEnabled && fdAddr.trim()) {
-      props.fd_addr = fdAddr.trim()
-      props.fd_ttl = parseInt(fdTtl, 10) || 60
-    }
-    if (bbmds.length > 0) props.bbmds = bbmds
 
     updateNetwork({ path, name: name || path, desc, props })
   }
@@ -894,8 +977,12 @@ function NetworkConfig({ path }: NetworkConfigProps) {
         </div>
       </div>
 
-      <form onSubmit={save} className="flex-1 overflow-y-auto">
-        <div className="max-w-2xl px-6 py-5 space-y-6">
+      <div className="flex-1 overflow-y-auto">
+        <div className="max-w-2xl px-6 py-5 space-y-4">
+
+        <CollapsibleSection title="Settings" defaultOpen>
+        <form onSubmit={save}>
+        <div className="px-4 py-4 space-y-6">
 
           {/* General */}
           <section>
@@ -934,7 +1021,15 @@ function NetworkConfig({ path }: NetworkConfigProps) {
             </div>
           </section>
 
+          {net.protocol === 'http' && (
+            <div className="rounded-md bg-indigo-50 border border-indigo-100 px-3 py-3 text-xs text-indigo-700">
+              Root HTTP/API URLs are treated as devices.  URL paths to access target data are configured as points.
+            </div>
+          )}
+
           {/* BACnet/IP Transport */}
+          {net.protocol === 'bacnet-ip' && (
+          <>
           <section>
             <h3 className="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-3">BACnet/IP Transport</h3>
             <div className="bg-white rounded-lg border border-gray-200 divide-y divide-gray-100">
@@ -1079,6 +1174,8 @@ function NetworkConfig({ path }: NetworkConfigProps) {
               )}
             </div>
           </section>
+          </>
+          )}
 
           {error && (
             <p className="text-xs text-red-500 flex items-center gap-1">
@@ -1087,8 +1184,8 @@ function NetworkConfig({ path }: NetworkConfigProps) {
           )}
         </div>
 
-        {/* Sticky save footer */}
-        <div className="sticky bottom-0 border-t border-gray-200 bg-white px-6 py-3 flex justify-end">
+        {/* Save footer */}
+        <div className="border-t border-gray-100 bg-gray-50 px-4 py-3 flex justify-end">
           <button
             type="submit"
             disabled={isPending}
@@ -1098,7 +1195,17 @@ function NetworkConfig({ path }: NetworkConfigProps) {
             Save Changes
           </button>
         </div>
-      </form>
+        </form>
+        </CollapsibleSection>
+
+        {net.protocol === 'bacnet-ip' && (
+          <CollapsibleSection title="Discover" defaultOpen={false}>
+            <DiscoverPanel networkPath={path} onAddDevice={onAddDevice} />
+          </CollapsibleSection>
+        )}
+
+        </div>
+      </div>
     </div>
   )
 }
@@ -1117,8 +1224,7 @@ interface SidebarTreeProps {
   onSelectNetwork: (path: string) => void
   onSelectDevice: (path: string) => void
   onAddNetwork: () => void
-  onDiscover: (networkPath: string) => void
-  onAddVirtual: (networkPath: string) => void
+  onAddHttp: (networkPath: string) => void
 }
 
 function SidebarTree({
@@ -1126,8 +1232,7 @@ function SidebarTree({
   onSelectNetwork,
   onSelectDevice,
   onAddNetwork,
-  onDiscover,
-  onAddVirtual,
+  onAddHttp,
 }: SidebarTreeProps) {
   const { data: networks, isLoading: netLoading, error: netError } = useNetworks()
   const { data: allDevices } = useDevices()
@@ -1198,6 +1303,7 @@ function SidebarTree({
           const isNetSelected = selection?.kind === 'network' && selection.path === net.path
           const isExpanded = expanded.has(net.path)
           const isVirtual = net.protocol === 'virtual'
+          const isHttp = net.protocol === 'http'
           const netDevices = (allDevices ?? []).filter(d => d.network_path === net.path)
 
           return (
@@ -1220,7 +1326,7 @@ function SidebarTree({
                 <div className="flex-1 min-w-0">
                   <p className="text-xs font-medium text-gray-800 truncate">{net.name || net.path}</p>
                   <p className="text-[10px] text-gray-400 mt-0.5">
-                    <span className={isVirtual ? 'text-purple-500 font-medium' : 'text-blue-500 font-medium'}>
+                    <span className={isVirtual ? 'text-purple-500 font-medium' : isHttp ? 'text-indigo-500 font-medium' : 'text-blue-500 font-medium'}>
                       {protocolBadge(net.protocol)}
                     </span>
                     {' · '}{net.device_count} device{net.device_count !== 1 ? 's' : ''}
@@ -1228,21 +1334,13 @@ function SidebarTree({
                 </div>
 
                 <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0">
-                  {isVirtual ? (
+                  {isHttp && (
                     <button
-                      onClick={e => { e.stopPropagation(); onAddVirtual(net.path) }}
-                      className="p-1 text-purple-500 hover:text-purple-700 hover:bg-purple-50 rounded transition-colors"
-                      title="Add virtual device"
+                      onClick={e => { e.stopPropagation(); onAddHttp(net.path) }}
+                      className="p-1 text-indigo-500 hover:text-indigo-700 hover:bg-indigo-50 rounded transition-colors"
+                      title="Add service"
                     >
                       <Plus size={11} />
-                    </button>
-                  ) : (
-                    <button
-                      onClick={e => { e.stopPropagation(); onDiscover(net.path) }}
-                      className="p-1 text-blue-500 hover:text-blue-700 hover:bg-blue-50 rounded transition-colors"
-                      title="Discover devices"
-                    >
-                      <Search size={11} />
                     </button>
                   )}
                   <button
@@ -1262,7 +1360,7 @@ function SidebarTree({
                 <div className="ml-5 border-l border-gray-100">
                   {netDevices.length === 0 ? (
                     <p className="px-3 py-1.5 text-[10px] text-gray-400 italic">
-                      {isVirtual ? 'No devices' : 'No devices — click 🔍 to scan'}
+                      {net.protocol === 'bacnet-ip' ? 'No devices — see Discover in Settings' : 'No devices'}
                     </p>
                   ) : netDevices.map(dev => {
                     const isDevSelected = selection?.kind === 'device' && selection.path === dev.path
@@ -1434,135 +1532,6 @@ function CommandPalette({ onClose, onSelectNetwork, onSelectDevice }: CommandPal
   )
 }
 
-// ---- Priority Array Panel ----
-
-const PRIORITY_LABELS: Record<number, string> = {
-  1: 'Manual-Life Safety', 2: 'Auto-Life Safety', 3: 'Available', 4: 'Available',
-  5: 'Critical Equip Ctrl', 6: 'Min On/Off', 7: 'Available', 8: 'Manual Operator',
-  9: 'Available', 10: 'Available', 11: 'Available', 12: 'Available',
-  13: 'Available', 14: 'Available', 15: 'Available', 16: 'Scheduling',
-}
-
-interface PriorityPanelProps {
-  pointPath: string
-  valueType: string
-  colSpan: number
-  onClose: () => void
-}
-
-function PriorityPanel({ pointPath, valueType, colSpan, onClose }: PriorityPanelProps) {
-  const { data, isLoading, error } = usePriorityArray(pointPath, true)
-  const { mutate: override, isPending: overriding } = useOverridePoint()
-  const { mutate: release } = useReleasePoint()
-  const [overrideValue, setOverrideValue] = useState('')
-  const [overridePriority, setOverridePriority] = useState(8)
-  const [releasingPriority, setReleasingPriority] = useState<number | null>(null)
-
-  function handleOverride(e: React.FormEvent) {
-    e.preventDefault()
-    let parsed: unknown = overrideValue
-    if (valueType === 'float') parsed = parseFloat(overrideValue) || 0
-    else if (valueType === 'bool') parsed = overrideValue.toLowerCase() === 'true'
-    override({ path: pointPath, value: parsed, priority: overridePriority })
-  }
-
-  function handleRelease(priority: number) {
-    setReleasingPriority(priority)
-    release({ path: pointPath, priority }, { onSettled: () => setReleasingPriority(null) })
-  }
-
-  return (
-    <tr>
-      <td colSpan={colSpan} className="p-0 border-t border-blue-100">
-        <div className="px-4 py-2 bg-blue-50/30">
-          <div className="bg-white rounded-lg border border-gray-200 overflow-hidden text-xs max-w-lg">
-            <div className="flex items-center justify-between px-3 py-2 border-b border-gray-100 bg-gray-50/80">
-              <span className="text-[10px] font-semibold text-gray-600 uppercase tracking-wider">Priority Array</span>
-              <button onClick={onClose} className="text-gray-400 hover:text-gray-600 transition-colors"><X size={11} /></button>
-            </div>
-
-            {isLoading && (
-              <div className="flex items-center justify-center gap-1.5 py-4 text-gray-400">
-                <Loader2 size={11} className="animate-spin" /> Reading…
-              </div>
-            )}
-            {error && (
-              <div className="flex items-center gap-1.5 text-red-500 px-3 py-2">
-                <AlertCircle size={11} /> {error.message}
-              </div>
-            )}
-
-            {data && (
-              <>
-                <div className="max-h-44 overflow-y-auto divide-y divide-gray-50">
-                  {data.slots.map(slot => (
-                    <div
-                      key={slot.priority}
-                      className={`flex items-center gap-2 px-3 py-1 ${slot.active ? 'bg-amber-50' : ''}`}
-                    >
-                      <span className="text-gray-400 font-mono text-[10px] w-5 flex-shrink-0">P{slot.priority}</span>
-                      <span className="text-gray-300 text-[9px] w-28 truncate flex-shrink-0">{PRIORITY_LABELS[slot.priority]}</span>
-                      <span className={`flex-1 font-mono font-semibold text-[11px] ${slot.active ? 'text-amber-700' : 'text-gray-300'}`}>
-                        {slot.active ? fmtVal(slot.value) : '—'}
-                      </span>
-                      {slot.active && (
-                        <button
-                          onClick={() => handleRelease(slot.priority)}
-                          disabled={releasingPriority === slot.priority}
-                          className="text-[9px] text-red-400 hover:text-red-600 font-medium disabled:opacity-50 flex-shrink-0"
-                        >
-                          {releasingPriority === slot.priority
-                            ? <Loader2 size={9} className="animate-spin" />
-                            : 'Release'}
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-
-                {data.relinquish_default != null && (
-                  <div className="px-3 py-1.5 border-t border-gray-100 text-[10px] text-gray-500">
-                    Relinquish Default: <span className="font-mono text-gray-700">{fmtVal(data.relinquish_default)}</span>
-                  </div>
-                )}
-
-                <form onSubmit={handleOverride} className="flex items-center gap-2 px-3 py-2 border-t border-gray-100">
-                  <span className="text-gray-600 font-medium flex-shrink-0 text-[10px]">Override</span>
-                  <input
-                    className="flex-1 min-w-0 border border-gray-200 rounded px-2 py-1 text-[10px] font-mono focus:outline-none focus:ring-1 focus:ring-blue-300"
-                    placeholder={valueType === 'bool' ? 'true / false' : '0.0'}
-                    value={overrideValue}
-                    onChange={e => setOverrideValue(e.target.value)}
-                    required
-                  />
-                  <span className="text-gray-500 text-[10px] flex-shrink-0">at</span>
-                  <select
-                    className="border border-gray-200 rounded px-1.5 py-1 text-[10px] bg-white focus:outline-none focus:ring-1 focus:ring-blue-300"
-                    value={overridePriority}
-                    onChange={e => setOverridePriority(Number(e.target.value))}
-                  >
-                    {Array.from({ length: 16 }, (_, i) => i + 1).map(p => (
-                      <option key={p} value={p}>P{p}</option>
-                    ))}
-                  </select>
-                  <button
-                    type="submit"
-                    disabled={overriding}
-                    className="flex items-center gap-1 text-[10px] bg-blue-600 text-white px-2.5 py-1 rounded hover:bg-blue-700 disabled:opacity-50 transition-colors flex-shrink-0"
-                  >
-                    {overriding && <Loader2 size={8} className="animate-spin" />}
-                    Set
-                  </button>
-                </form>
-              </>
-            )}
-          </div>
-        </div>
-      </td>
-    </tr>
-  )
-}
-
 // ---- Device Detail Panel ----
 
 function objTypeBadgeClass(type: number): string {
@@ -1576,13 +1545,16 @@ interface DeviceDetailProps {
   path: string
   isVirtual?: boolean
   onAddPoint: () => void
+  onEditPoint: (pt: PointSummary) => void
 }
 
-function DeviceDetail({ path, isVirtual = false, onAddPoint }: DeviceDetailProps) {
+function DeviceDetail({ path, isVirtual = false, onAddPoint, onEditPoint }: DeviceDetailProps) {
   const { data, isLoading, error } = useDevice(path)
   const { mutate: removePoint } = useRemovePoint()
   const { mutate: writePoint } = useWritePoint()
   const { mutate: addPoint } = useAddPoint(path)
+  const { mutate: updatePoint } = useUpdatePoint()
+  const { mutate: pollNow } = usePollPointNow()
 
   const {
     data: objects,
@@ -1595,6 +1567,27 @@ function DeviceDetail({ path, isVirtual = false, onAddPoint }: DeviceDetailProps
   const [editValue, setEditValue] = useState('')
   const [addingKey, setAddingKey] = useState<string | null>(null)
   const [priorityPath, setPriorityPath] = useState<string | null>(null)
+  const [detailPath, setDetailPath] = useState<string | null>(null)
+  const [pollingPath, setPollingPath] = useState<string | null>(null)
+
+  function forcePoll(ptPath: string) {
+    setPollingPath(ptPath)
+    pollNow(ptPath, { onSettled: () => setPollingPath(null) })
+  }
+
+  function toggleEnabled(pt: PointSummary) {
+    updatePoint({
+      path: pt.path,
+      name: pt.name,
+      desc: pt.desc,
+      value_type: pt.value_type,
+      direction: pt.direction,
+      units: pt.units,
+      scan_rate_ms: pt.scan_rate_ms,
+      props: pt.props ?? {},
+      enabled: !pt.enabled,
+    })
+  }
 
   const addedKeys = useMemo(() => {
     const s = new Set<string>()
@@ -1723,13 +1716,16 @@ function DeviceDetail({ path, isVirtual = false, onAddPoint }: DeviceDetailProps
                   const isCommandable = !isVirtual && (pt.direction === 'out' || pt.direction === 'inout') && pt.props?.object_type != null
                   return (
                     <React.Fragment key={pt.path}>
-                      <tr className="hover:bg-gray-50 group">
+                      <tr className={`hover:bg-gray-50 group ${pt.enabled ? '' : 'opacity-50'}`}>
                         <td className="px-4 py-2.5">{statusDot(pt.status)}</td>
                         <td className="px-3 py-2.5 font-medium text-gray-800">
                           <span className="flex items-center gap-1.5">
                             {pt.name}
-                            {!!pt.props?.webhook_url && (
-                              <span className="text-[9px] font-semibold uppercase tracking-wide bg-indigo-100 text-indigo-600 px-1.5 py-0.5 rounded">webhook</span>
+                            {!!pt.props?.path && (
+                              <span className="text-[9px] font-semibold uppercase tracking-wide bg-indigo-100 text-indigo-600 px-1.5 py-0.5 rounded">http</span>
+                            )}
+                            {!pt.enabled && (
+                              <span className="text-[9px] font-semibold uppercase tracking-wide bg-gray-200 text-gray-500 px-1.5 py-0.5 rounded">paused</span>
                             )}
                           </span>
                         </td>
@@ -1770,16 +1766,53 @@ function DeviceDetail({ path, isVirtual = false, onAddPoint }: DeviceDetailProps
                             {isCommandable && (
                               <button
                                 onClick={() => setPriorityPath(priorityPath === pt.path ? null : pt.path)}
-                                title="Priority Array"
+                                title="Commands"
                                 className={`text-[9px] font-semibold px-1.5 py-0.5 rounded transition-colors ${
                                   priorityPath === pt.path
                                     ? 'bg-amber-100 text-amber-700'
                                     : 'opacity-0 group-hover:opacity-100 bg-gray-100 text-gray-500 hover:bg-gray-200'
                                 }`}
                               >
-                                PA
+                                CMD
                               </button>
                             )}
+                            {!!pt.props?.path && !!pt.detail && (
+                              <button
+                                onClick={() => setDetailPath(detailPath === pt.path ? null : pt.path)}
+                                title="Last response"
+                                className={`transition-colors ${
+                                  detailPath === pt.path
+                                    ? 'text-indigo-600'
+                                    : 'opacity-0 group-hover:opacity-100 text-gray-400 hover:text-indigo-600'
+                                }`}
+                              >
+                                <Info size={12} />
+                              </button>
+                            )}
+                            {!!pt.props?.path && (
+                              <button
+                                onClick={() => onEditPoint(pt)}
+                                title="Edit point"
+                                className="opacity-0 group-hover:opacity-100 text-gray-400 hover:text-indigo-600 transition-opacity"
+                              >
+                                <Pencil size={11} />
+                              </button>
+                            )}
+                            <button
+                              onClick={() => forcePoll(pt.path)}
+                              disabled={pollingPath === pt.path}
+                              title="Force poll now"
+                              className="opacity-0 group-hover:opacity-100 text-gray-400 hover:text-blue-600 transition-opacity disabled:opacity-100"
+                            >
+                              <RefreshCw size={11} className={pollingPath === pt.path ? 'animate-spin' : ''} />
+                            </button>
+                            <button
+                              onClick={() => toggleEnabled(pt)}
+                              title={pt.enabled ? 'Pause polling' : 'Resume polling'}
+                              className="opacity-0 group-hover:opacity-100 text-gray-400 hover:text-amber-600 transition-opacity"
+                            >
+                              {pt.enabled ? <Pause size={11} /> : <Play size={11} />}
+                            </button>
                             <button
                               onClick={() => { if (confirm(`Remove ${pt.name}?`)) removePoint(pt.path) }}
                               className="opacity-0 group-hover:opacity-100 text-red-400 hover:text-red-600 transition-opacity"
@@ -1789,14 +1822,30 @@ function DeviceDetail({ path, isVirtual = false, onAddPoint }: DeviceDetailProps
                           </div>
                         </td>
                       </tr>
+                      {detailPath === pt.path && (
+                        <tr key={`detail-${pt.path}`}>
+                          <td colSpan={9} className="p-0 border-t border-indigo-100">
+                            <div className="px-4 py-2 bg-indigo-50/30">
+                              <p className="text-[10px] font-semibold text-indigo-700 uppercase tracking-wide mb-1">Last Response</p>
+                              <pre className="text-[10px] font-mono text-gray-600 whitespace-pre-wrap break-all max-h-40 overflow-y-auto bg-white border border-indigo-100 rounded p-2">
+                                {pt.detail}
+                              </pre>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
                       {priorityPath === pt.path && (
-                        <PriorityPanel
-                          key={`pa-${pt.path}`}
-                          pointPath={pt.path}
-                          valueType={pt.value_type}
-                          colSpan={9}
-                          onClose={() => setPriorityPath(null)}
-                        />
+                        <tr key={`pa-${pt.path}`}>
+                          <td colSpan={9} className="p-0 border-t border-blue-100">
+                            <div className="px-4 py-2 bg-blue-50/30">
+                              <PointCommandMenu
+                                pointPath={pt.path}
+                                valueType={pt.value_type}
+                                onClose={() => setPriorityPath(null)}
+                              />
+                            </div>
+                          </td>
+                        </tr>
                       )}
                     </React.Fragment>
                   )
@@ -1903,10 +1952,9 @@ function DeviceDetail({ path, isVirtual = false, onAddPoint }: DeviceDetailProps
 
 type Modal =
   | { kind: 'addNetwork' }
-  | { kind: 'discover'; networkPath: string }
   | { kind: 'addDevice'; discovered: DiscoveredDevice; networkPath: string }
-  | { kind: 'addVirtualDevice'; networkPath: string }
-  | { kind: 'addPoint'; devicePath: string; isVirtual: boolean }
+  | { kind: 'addHttpDevice'; networkPath: string }
+  | { kind: 'addPoint'; devicePath: string; protocol: string; editing?: PointSummary }
   | null
 
 export default function NetworkPage() {
@@ -1958,7 +2006,8 @@ export default function NetworkPage() {
     const dev = allDevices.find(d => d.path === selectedDevice)
     return networks.find(n => n.path === dev?.network_path) ?? null
   }, [selectedDevice, allDevices, networks])
-  const isVirtualNetwork = (selectedNetworkObj ?? selectedDeviceNetObj)?.protocol === 'virtual'
+  const selectedProtocol = (selectedNetworkObj ?? selectedDeviceNetObj)?.protocol
+  const isVirtualNetwork = selectedProtocol === 'virtual' || selectedProtocol === 'http'
 
   const selection: Selection = selectedDevice
     ? { kind: 'device', path: selectedDevice }
@@ -1973,18 +2022,21 @@ export default function NetworkPage() {
         onSelectNetwork={handleSelectNetwork}
         onSelectDevice={handleSelectDevice}
         onAddNetwork={() => setModal({ kind: 'addNetwork' })}
-        onDiscover={networkPath => setModal({ kind: 'discover', networkPath })}
-        onAddVirtual={networkPath => setModal({ kind: 'addVirtualDevice', networkPath })}
+        onAddHttp={networkPath => setModal({ kind: 'addHttpDevice', networkPath })}
       />
 
       {selectedDevice ? (
         <DeviceDetail
           path={selectedDevice}
           isVirtual={isVirtualNetwork}
-          onAddPoint={() => setModal({ kind: 'addPoint', devicePath: selectedDevice, isVirtual: isVirtualNetwork ?? false })}
+          onAddPoint={() => setModal({ kind: 'addPoint', devicePath: selectedDevice, protocol: selectedProtocol ?? 'bacnet-ip' })}
+          onEditPoint={pt => setModal({ kind: 'addPoint', devicePath: selectedDevice, protocol: selectedProtocol ?? 'bacnet-ip', editing: pt })}
         />
       ) : selectedNetwork ? (
-        <NetworkConfig path={selectedNetwork} />
+        <NetworkConfig
+          path={selectedNetwork}
+          onAddDevice={d => setModal({ kind: 'addDevice', discovered: d, networkPath: selectedNetwork })}
+        />
       ) : (
         <div className="flex-1 flex flex-col items-center justify-center text-gray-400">
           <NetworkIcon size={40} className="mb-4 opacity-25" />
@@ -2008,13 +2060,6 @@ export default function NetworkPage() {
       {modal?.kind === 'addNetwork' && (
         <AddNetworkModal onClose={() => setModal(null)} />
       )}
-      {modal?.kind === 'discover' && (
-        <DiscoverModal
-          networkPath={modal.networkPath}
-          onClose={() => setModal(null)}
-          onAddDevice={d => setModal({ kind: 'addDevice', discovered: d, networkPath: modal.networkPath })}
-        />
-      )}
       {modal?.kind === 'addDevice' && (
         <AddDeviceForm
           discovered={modal.discovered}
@@ -2022,16 +2067,17 @@ export default function NetworkPage() {
           onClose={() => setModal(null)}
         />
       )}
-      {modal?.kind === 'addVirtualDevice' && (
-        <AddVirtualDeviceModal
+      {modal?.kind === 'addHttpDevice' && (
+        <AddHttpDeviceModal
           networkPath={modal.networkPath}
           onClose={() => setModal(null)}
         />
       )}
       {modal?.kind === 'addPoint' && (
-        <AddPointModal
+        <PointModal
           devicePath={modal.devicePath}
-          isVirtual={modal.isVirtual}
+          protocol={modal.protocol}
+          editing={modal.editing}
           onClose={() => setModal(null)}
         />
       )}

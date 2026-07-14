@@ -2,10 +2,11 @@ import { createContext, useContext } from 'react'
 import { Handle, Position } from '@xyflow/react'
 import type { NodeProps } from '@xyflow/react'
 import {
-  getSlots, getCategory,
+  getSlots, getCategory, hasConfigRow,
   HEADER_H, CONFIG_H, SLOT_H, PAD_V, NODE_W,
   handleTop,
 } from './nodeConfig'
+import { StatusDot } from '../../lib/pointStatus'
 
 export const NodeDeleteCtx = createContext<(id: string) => void>(() => {})
 
@@ -13,6 +14,7 @@ export interface SheetNodeData extends Record<string, unknown> {
   nodeType: string
   config?: Record<string, unknown>
   slotValues: Record<string, unknown>
+  status?: number
 }
 
 function fmtVal(v: unknown): string {
@@ -23,15 +25,18 @@ function fmtVal(v: unknown): string {
 }
 
 export default function SheetNode(props: NodeProps) {
-  const { nodeType, config, slotValues } = props.data as SheetNodeData
+  const { nodeType, config, slotValues, status } = props.data as SheetNodeData
   const selected = props.selected
   const onDelete = useContext(NodeDeleteCtx)
   const { inputs, outputs } = getSlots(nodeType)
   const cat = getCategory(nodeType)
-  const hasConfig = nodeType === 'point_read' || nodeType === 'point_write'
-  // Show display name if set (label), otherwise fall back to the raw path
+  const hasConfig = hasConfigRow(nodeType)
+  const isPointNode = nodeType === 'point'
+  // Show display name if set (label), otherwise fall back to the raw path/key
   const configLabel = hasConfig
-    ? String(config?.label ?? config?.path ?? '')
+    ? isPointNode
+      ? String(config?.name ?? '')
+      : String(config?.label ?? config?.path ?? '')
     : ''
 
   const rows = Math.max(inputs.length, outputs.length, 1)
@@ -52,7 +57,10 @@ export default function SheetNode(props: NodeProps) {
           style={{ height: HEADER_H }}
           className={`flex items-center justify-between px-2.5 ${cat.headerBg} ${cat.headerText}`}
         >
-          <span className="font-semibold tracking-wide">{nodeType}</span>
+          <span className="font-semibold tracking-wide flex items-center gap-1.5">
+            {nodeType}
+            {isPointNode && status !== undefined && <StatusDot status={status} />}
+          </span>
           <span className="text-[10px] opacity-70 uppercase tracking-widest">{cat.label}</span>
         </div>
 
@@ -61,7 +69,7 @@ export default function SheetNode(props: NodeProps) {
           <div
             style={{ height: CONFIG_H }}
             className="flex items-center px-2.5 bg-gray-50 border-b border-gray-100 text-gray-500 truncate"
-            title={String(config?.path ?? '')}
+            title={String(isPointNode ? config?.name ?? '' : config?.path ?? '')}
           >
             {configLabel}
           </div>

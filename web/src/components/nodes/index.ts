@@ -18,6 +18,7 @@ export const nodeTypes: NodeTypes = {
   switch: SheetNode,
   point_read: SheetNode,
   point_write: SheetNode,
+  point: SheetNode,
   sine_wave: SheetNode,
   bool_toggle: SheetNode,
 }

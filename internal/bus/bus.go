@@ -33,10 +33,17 @@ func New() *Bus {
 // Publish sends a value-change event to all subscribers of path.
 // Slow subscribers are dropped (non-blocking send).
 func (b *Bus) Publish(path string, v model.Value) {
-	e := Event{Path: path, Value: v}
+	b.deliver(path, Event{Path: path, Value: v})
+}
 
+// deliver sends e to every subscriber registered under subKey. subKey is
+// purely a routing key (a real point path, or the special "*" wildcard
+// key) — it is deliberately never written into the delivered Event, so
+// wildcard subscribers still see each event's true original path rather
+// than the literal "*" they're registered under. See PublishAll.
+func (b *Bus) deliver(subKey string, e Event) {
 	b.mu.RLock()
-	subs := b.subs[path]
+	subs := b.subs[subKey]
 	b.mu.RUnlock()
 
 	for _, s := range subs {
@@ -80,7 +87,10 @@ func (b *Bus) SubscribeAll() (<-chan Event, func()) {
 }
 
 // PublishAll is called by any publisher that wants to also notify wildcard subscribers.
+// Wildcard subscribers receive the event with its real path intact — "*" is
+// only the routing key used to find them, never the delivered Event's Path.
 func (b *Bus) PublishAll(path string, v model.Value) {
-	b.Publish(path, v)
-	b.Publish("*", v)
+	e := Event{Path: path, Value: v}
+	b.deliver(path, e)
+	b.deliver("*", e)
 }

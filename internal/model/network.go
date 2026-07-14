@@ -10,7 +10,8 @@ package model
 //	modbus-tcp: (no network-level props; devices carry host/port)
 //	modbus-rtu: {"serial_port": "/dev/ttyUSB0", "baud": 9600, "parity": "N"}
 //	mqtt:       {"broker": "tcp://localhost:1883", "client_id": "bas"}
-//	virtual:    (no props required)
+//	virtual:    (no props required) — internal use only (backs the engine's
+//	            auto-created Global Setpoints network); not user-creatable.
 type Network struct {
 	Node
 	Protocol string // "bacnet-ip", "modbus-tcp", "modbus-rtu", "mqtt", "virtual"

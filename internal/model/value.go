@@ -16,6 +16,10 @@ type Value struct {
 	Raw       any
 	Timestamp time.Time
 	Status    StatusFlag
+	// Detail holds protocol-specific context for the last read — e.g. an
+	// HTTP driver's raw response body, or an error message. Empty for
+	// protocols that don't populate it.
+	Detail string
 }
 
 func (v Value) IsOK() bool    { return v.Status == StatusOK }
@@ -28,4 +32,10 @@ func NewValue(raw any) Value {
 
 func FaultValue() Value {
 	return Value{Raw: nil, Timestamp: time.Now(), Status: StatusFault}
+}
+
+// FaultValueWithDetail is FaultValue with protocol-specific context attached
+// (e.g. an HTTP status code/body, or a parse error) — see Value.Detail.
+func FaultValueWithDetail(detail string) Value {
+	return Value{Raw: nil, Timestamp: time.Now(), Status: StatusFault, Detail: detail}
 }

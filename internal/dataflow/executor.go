@@ -1,6 +1,7 @@
 package dataflow
 
 import (
+	"bas-supervisor/internal/safeguard"
 	"context"
 	"sync"
 )
@@ -60,8 +61,11 @@ func (e *Executor) Start(ctx context.Context) error {
 				Inject: func(slotName string, value any) {
 					e.InjectOutput(nodeID, slotName, value)
 				},
-				Bus:    e.sc.Bus,
-				Writer: e.sc.Writer,
+				Bus:          e.sc.Bus,
+				Writer:       e.sc.Writer,
+				CurrentValue: e.sc.CurrentValue,
+				Registrar:    e.sc.Registrar,
+				SheetID:      e.sc.SheetID,
 			}
 			if err := s.Start(ctx, sc); err != nil {
 				return err
@@ -162,9 +166,9 @@ func (e *Executor) run(ctx context.Context) {
 					break drain
 				}
 			}
-			e.processWave(updates)
+			safeguard.Try("dataflow.executor.processWave", func() { e.processWave(updates) })
 			if e.onWave != nil {
-				e.onWave(e.AllSlotValues())
+				safeguard.Try("dataflow.executor.onWave", func() { e.onWave(e.AllSlotValues()) })
 			}
 
 		case <-ctx.Done():
@@ -228,7 +232,13 @@ func (e *Executor) processWave(updates []outputUpdate) {
 			}
 		}
 
-		outputs := n.Execute(inputs)
+		// A panicking node (bad type assertion, divide-by-zero on an integer
+		// type, etc.) must not abort the whole wave — recover and treat it as
+		// "no output this tick" so the rest of the graph keeps running.
+		var outputs map[string]any
+		safeguard.Try("dataflow.node.Execute:"+nodeID, func() {
+			outputs = n.Execute(inputs)
+		})
 
 		// Apply outputs and propagate changes to downstream input slots.
 		for slotName, newVal := range outputs {

@@ -2,6 +2,7 @@ package ws
 
 import (
 	"bas-supervisor/internal/model"
+	"bas-supervisor/internal/safeguard"
 	"context"
 	"encoding/json"
 	"log"
@@ -41,7 +42,13 @@ func (c *Client) readPump() {
 	for {
 		_, raw, err := c.conn.ReadMessage()
 		if err != nil {
-			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+			// CloseNoStatusReceived (1005) is what a browser reports when the
+			// client closes without an explicit status code — exactly what
+			// happens on every normal SPA navigation, since the React cleanup
+			// in web/src/api/ws.ts calls ws.close() with no arguments. That's
+			// expected/frequent, not an error worth logging.
+			if websocket.IsUnexpectedCloseError(err,
+				websocket.CloseGoingAway, websocket.CloseAbnormalClosure, websocket.CloseNoStatusReceived) {
 				log.Printf("ws: client read error: %v", err)
 			}
 			return
@@ -53,7 +60,7 @@ func (c *Client) readPump() {
 			continue
 		}
 
-		c.handle(msg)
+		safeguard.Try("ws.client.handle", func() { c.handle(msg) })
 	}
 }
 
@@ -64,6 +71,11 @@ func (c *Client) writePump() {
 	defer func() {
 		ticker.Stop()
 		c.conn.Close()
+	}()
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("safeguard: recovered panic in ws.client.writePump: %v", r)
+		}
 	}()
 
 	for {

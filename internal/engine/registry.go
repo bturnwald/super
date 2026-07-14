@@ -15,6 +15,10 @@ type Registry struct {
 	devices  map[string]*model.Device
 	points   map[string]*model.Point
 
+	// networkOrder preserves network registration order — Go map iteration is
+	// randomized, and the network list must not reorder itself between fetches.
+	networkOrder []string
+
 	// Reverse indexes for fast child lookups.
 	networkDevices map[string][]string // network path → device paths
 	devicePoints   map[string][]string // device path  → point paths
@@ -38,6 +42,7 @@ func (r *Registry) RegisterNetwork(n *model.Network) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.networks[n.Path] = n
+	r.networkOrder = appendUnique(r.networkOrder, n.Path)
 	if _, ok := r.networkDevices[n.Path]; !ok {
 		r.networkDevices[n.Path] = nil
 	}
@@ -109,32 +114,47 @@ func (r *Registry) NetworkForDevice(devicePath string) (*model.Network, error) {
 
 // ---- Snapshots ----
 
+// AllNetworks returns every network in stable registration order.
 func (r *Registry) AllNetworks() []*model.Network {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make([]*model.Network, 0, len(r.networks))
-	for _, n := range r.networks {
-		out = append(out, n)
+	out := make([]*model.Network, 0, len(r.networkOrder))
+	for _, path := range r.networkOrder {
+		if n, ok := r.networks[path]; ok {
+			out = append(out, n)
+		}
 	}
 	return out
 }
 
+// AllDevices returns every device grouped by network in stable registration order.
 func (r *Registry) AllDevices() []*model.Device {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make([]*model.Device, 0, len(r.devices))
-	for _, d := range r.devices {
-		out = append(out, d)
+	for _, netPath := range r.networkOrder {
+		for _, devPath := range r.networkDevices[netPath] {
+			if d, ok := r.devices[devPath]; ok {
+				out = append(out, d)
+			}
+		}
 	}
 	return out
 }
 
+// AllPoints returns every point grouped by network/device in stable registration order.
 func (r *Registry) AllPoints() []*model.Point {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make([]*model.Point, 0, len(r.points))
-	for _, p := range r.points {
-		out = append(out, p)
+	for _, netPath := range r.networkOrder {
+		for _, devPath := range r.networkDevices[netPath] {
+			for _, ptPath := range r.devicePoints[devPath] {
+				if p, ok := r.points[ptPath]; ok {
+					out = append(out, p)
+				}
+			}
+		}
 	}
 	return out
 }
@@ -172,6 +192,7 @@ func (r *Registry) RemoveNetwork(path string) {
 	defer r.mu.Unlock()
 	delete(r.networks, path)
 	delete(r.networkDevices, path)
+	r.networkOrder = removeFrom(r.networkOrder, path)
 }
 
 func (r *Registry) RemoveDevice(path string) {
@@ -222,6 +243,7 @@ func (r *Registry) Clear() {
 	r.networks = make(map[string]*model.Network)
 	r.devices = make(map[string]*model.Device)
 	r.points = make(map[string]*model.Point)
+	r.networkOrder = nil
 	r.networkDevices = make(map[string][]string)
 	r.devicePoints = make(map[string][]string)
 	r.pointDevice = make(map[string]string)

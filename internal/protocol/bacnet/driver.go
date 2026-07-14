@@ -3,6 +3,7 @@ package bacnet
 import (
 	"bas-supervisor/internal/model"
 	"bas-supervisor/internal/protocol"
+	"bas-supervisor/internal/safeguard"
 	"context"
 	"encoding/hex"
 	"fmt"
@@ -19,13 +20,21 @@ var _ protocol.Discoverer = (*Driver)(nil)
 var _ protocol.ObjectBrowser = (*Driver)(nil)
 var _ protocol.PriorityController = (*Driver)(nil)
 
+// maxConcurrentRequestsPerDevice bounds how many requests may be in flight
+// to a single device at once. Many field controllers (VAVs, etc.) can only
+// queue a handful of requests; without this, a device with multiple
+// scan-rate groups ticking at once (or a poll racing a manual write) can
+// fire several concurrent requests at a controller that can only handle one.
+const maxConcurrentRequestsPerDevice = 4
+
 // bacnetDev holds runtime addressing for one registered device.
 type bacnetDev struct {
 	addr     *net.UDPAddr
 	instance uint32
-	maxAPDU  uint32 // from I-Am or fetched on AddDevice; 0 = unknown → conservative fallback
-	dnet     uint16 // non-zero: device is on a non-IP BACnet network behind a router
-	dadr     []byte // device MAC address on that network (empty = no routing)
+	maxAPDU  uint32        // from I-Am or fetched on AddDevice; 0 = unknown → conservative fallback
+	dnet     uint16        // non-zero: device is on a non-IP BACnet network behind a router
+	dadr     []byte        // device MAC address on that network (empty = no routing)
+	sem      chan struct{} // bounds concurrent in-flight requests to this device
 }
 
 // route returns a Routing for use in client requests, or nil if no routing is needed.
@@ -35,6 +44,19 @@ func (bd *bacnetDev) route() *Routing {
 	}
 	return &Routing{DNET: bd.dnet, DADR: bd.dadr}
 }
+
+// acquire blocks until a request slot for this device is free, or ctx is
+// done. On a nil error, the caller must call release exactly once.
+func (bd *bacnetDev) acquire(ctx context.Context) error {
+	select {
+	case bd.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (bd *bacnetDev) release() { <-bd.sem }
 
 // Driver is a BACnet/IP implementation of protocol.Driver.
 // One Driver instance manages an entire BACnet/IP network — all devices
@@ -101,7 +123,7 @@ func (d *Driver) Connect(ctx context.Context, network *model.Network) error {
 		d.fdBBMD = bbmdAddr
 		d.fdTTL = ttl
 		d.fdCancel = cancel
-		go d.renewFDRegistration(fdCtx)
+		safeguard.Go("bacnet.renewFDRegistration", func() { d.renewFDRegistration(fdCtx) })
 	}
 
 	return nil
@@ -143,7 +165,14 @@ func (d *Driver) AddDevice(dev *model.Device) error {
 	maxAPDU, _ := anyToUint32(dev.Props["max_apdu"])
 	dnet, dadr := extractRouting(dev.Props)
 
-	bdev := &bacnetDev{addr: addr, instance: instance, maxAPDU: maxAPDU, dnet: dnet, dadr: dadr}
+	bdev := &bacnetDev{
+		addr:     addr,
+		instance: instance,
+		maxAPDU:  maxAPDU,
+		dnet:     dnet,
+		dadr:     dadr,
+		sem:      make(chan struct{}, maxConcurrentRequestsPerDevice),
+	}
 	d.mu.Lock()
 	d.devs[dev.Path] = bdev
 	d.mu.Unlock()
@@ -151,7 +180,7 @@ func (d *Driver) AddDevice(dev *model.Device) error {
 	// For manually-added devices (max_apdu not in props), query it from the device.
 	// This runs in the background so AddDevice returns immediately.
 	if maxAPDU == 0 && d.client != nil {
-		go d.fetchMaxAPDU(bdev)
+		safeguard.Go("bacnet.fetchMaxAPDU", func() { d.fetchMaxAPDU(bdev) })
 	}
 	return nil
 }
@@ -235,7 +264,7 @@ func (d *Driver) Subscribe(ctx context.Context, p *model.Point, ch chan<- model.
 	d.subs[p.Path] = &subscription{processID: processID, addr: dev.addr, cancel: cancel}
 	d.subMu.Unlock()
 
-	go d.renewLoop(subCtx, dev.addr, processID, obj, lifetime, dev.route())
+	safeguard.Go("bacnet.renewLoop", func() { d.renewLoop(subCtx, dev.addr, processID, obj, lifetime, dev.route()) })
 	return nil
 }
 
@@ -407,7 +436,9 @@ func (d *Driver) renewFDRegistration(ctx context.Context) {
 	for {
 		select {
 		case <-ticker.C:
-			_ = d.client.RegisterWithBBMD(ctx, d.fdBBMD, d.fdTTL)
+			safeguard.Try("bacnet.renewFDRegistration.tick", func() {
+				_ = d.client.RegisterWithBBMD(ctx, d.fdBBMD, d.fdTTL)
+			})
 		case <-ctx.Done():
 			return
 		}
@@ -421,7 +452,9 @@ func (d *Driver) renewLoop(ctx context.Context, addr *net.UDPAddr, processID uin
 	for {
 		select {
 		case <-ticker.C:
-			_ = d.client.SubscribeCOV(ctx, addr, processID, obj, false, false, lifetime, route)
+			safeguard.Try("bacnet.renewLoop.tick", func() {
+				_ = d.client.SubscribeCOV(ctx, addr, processID, obj, false, false, lifetime, route)
+			})
 		case <-ctx.Done():
 			_ = d.client.SubscribeCOV(context.Background(), addr, processID, obj, true, false, 0, route)
 			d.client.UnregisterCOVHandler(processID)
@@ -443,7 +476,11 @@ func (d *Driver) readPointsRPM(ctx context.Context, dev *bacnetDev, points []*mo
 		if end > len(objects) {
 			end = len(objects)
 		}
+		if err := dev.acquire(ctx); err != nil {
+			return d.readPointsSerial(ctx, dev, points)
+		}
 		chunk, err := d.client.ReadPropertyMultiple(ctx, dev.addr, objects[i:end], dev.route())
+		dev.release()
 		if err != nil {
 			return d.readPointsSerial(ctx, dev, points)
 		}
@@ -460,7 +497,12 @@ func (d *Driver) readPointsSerial(ctx context.Context, dev *bacnetDev, points []
 			values[i] = model.FaultValue()
 			continue
 		}
+		if err := dev.acquire(ctx); err != nil {
+			values[i] = model.FaultValue()
+			continue
+		}
 		result, err := d.client.ReadProperty(ctx, dev.addr, obj, prop, -1, dev.route())
+		dev.release()
 		if err != nil {
 			values[i] = model.FaultValue()
 			continue
@@ -485,6 +527,10 @@ func (d *Driver) writeProperty(ctx context.Context, dev *bacnetDev, p *model.Poi
 		return err
 	}
 	priority := writePriority(p)
+	if err := dev.acquire(ctx); err != nil {
+		return err
+	}
+	defer dev.release()
 	return d.client.WriteProperty(ctx, dev.addr, obj, prop, encoded, priority, dev.route())
 }
 
@@ -591,15 +637,19 @@ func buildRPMRequest(points []*model.Point) ([]RPMObject, map[int]pointKey, erro
 			objIndex[obj] = idx
 			objects = append(objects, RPMObject{ObjectID: obj})
 		}
-		alreadyAdded := false
-		for _, existing := range objects[idx].Properties {
-			if existing == prop {
-				alreadyAdded = true
-				break
+		// Status_Flags is requested alongside every object's value property so
+		// override status can be reported without a separate round trip.
+		for _, want := range [2]PropertyID{prop, PropStatusFlags} {
+			alreadyAdded := false
+			for _, existing := range objects[idx].Properties {
+				if existing == want {
+					alreadyAdded = true
+					break
+				}
 			}
-		}
-		if !alreadyAdded {
-			objects[idx].Properties = append(objects[idx].Properties, prop)
+			if !alreadyAdded {
+				objects[idx].Properties = append(objects[idx].Properties, want)
+			}
 		}
 	}
 	return objects, pointIndex, nil
@@ -632,11 +682,27 @@ func mapRPMResults(points []*model.Point, pointIndex map[int]pointKey, results [
 		v, err := decodeValue(l.value)
 		if err != nil {
 			values[i] = model.FaultValue()
-		} else {
-			values[i] = v
+			continue
 		}
+		if sf, ok := valueMap[pointKey{k.obj, PropStatusFlags}]; ok && sf.err == nil && decodeStatusOverridden(sf.value) {
+			v.Status |= model.StatusOverride
+		}
+		values[i] = v
 	}
 	return values
+}
+
+// decodeStatusOverridden reports whether the BACnetStatusFlags bit string raw
+// (tag header + data) has the OVERRIDDEN bit (index 2, MSB-first) set.
+func decodeStatusOverridden(raw []byte) bool {
+	t, err := DecodeTag(raw)
+	if err != nil || t.Number != TagBitStr || t.Length < 2 {
+		return false
+	}
+	data := raw[t.HeaderLen : t.HeaderLen+t.Length]
+	// data[0] = count of unused bits in the last octet; data[1] = the octet
+	// holding IN_ALARM(bit0,0x80) FAULT(bit1,0x40) OVERRIDDEN(bit2,0x20) OUT_OF_SERVICE(bit3,0x10).
+	return data[1]&0x20 != 0
 }
 
 // ---- Value encode/decode ----

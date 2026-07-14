@@ -7,6 +7,7 @@ import SheetEditor from './pages/SheetEditor'
 import Placeholder from './pages/Placeholder'
 import Setup from './pages/Setup'
 import Settings from './pages/Settings'
+import Admin from './pages/Admin'
 
 // SetupGate blocks the app until the project has a name.
 // An empty name means first-run; the setup wizard collects it.
@@ -27,6 +28,7 @@ export default function App() {
           <Route path="sheets" element={<SheetList />} />
           <Route path="sheets/:id" element={<SheetEditor />} />
           <Route path="graphics" element={<Placeholder title="Graphics" />} />
+          <Route path="admin" element={<Admin />} />
           <Route path="settings" element={<Settings />} />
         </Route>
       </Route>

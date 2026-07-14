@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -51,18 +52,33 @@ CREATE TABLE IF NOT EXISTS points (
     units       TEXT NOT NULL DEFAULT '',
     enum_set    TEXT NOT NULL DEFAULT '[]',
     scan_rate   INTEGER NOT NULL DEFAULT 0,
-    props       TEXT NOT NULL DEFAULT '{}'
+    props       TEXT NOT NULL DEFAULT '{}',
+    enabled     INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS sheets (
-    id      TEXT PRIMARY KEY,
-    name    TEXT NOT NULL,
-    payload TEXT NOT NULL
+    id        TEXT PRIMARY KEY,
+    name      TEXT NOT NULL,
+    payload   TEXT NOT NULL,
+    folder_id TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS sheet_folders (
+    id        TEXT PRIMARY KEY,
+    name      TEXT NOT NULL,
+    parent_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS point_values (
     path       TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS point_overrides (
+    point_path TEXT    NOT NULL,
+    priority   INTEGER NOT NULL,
+    value_json TEXT    NOT NULL,
+    PRIMARY KEY(point_path, priority)
 );
 
 CREATE TABLE IF NOT EXISTS meta (
@@ -92,6 +108,14 @@ type Store struct {
 	buf     []historyRow
 	flushCh chan struct{}
 	done    chan struct{}
+
+	// pendingValues/pendingOverrides buffer config-table upserts/deletes for
+	// async batched flushing — see SavePointValue/SaveOverride/DeleteOverride
+	// and flushConfig. Keyed maps (rather than an append-only log like buf)
+	// so a later write/delete for the same key naturally collapses earlier
+	// pending entries into the last-write-wins outcome.
+	pendingValues    map[string]*valueOp
+	pendingOverrides map[overrideKey]*overrideOp
 }
 
 type historyRow struct {
@@ -99,6 +123,21 @@ type historyRow struct {
 	ts        int64
 	value     string
 	status    uint8
+}
+
+type valueOp struct {
+	raw      any
+	isDelete bool
+}
+
+type overrideKey struct {
+	path     string
+	priority uint8
+}
+
+type overrideOp struct {
+	raw      any
+	isDelete bool
 }
 
 // Open creates or opens the config and history databases inside dataDir.
@@ -112,6 +151,12 @@ func Open(dataDir string) (*Store, error) {
 	for _, tbl := range []string{"networks", "devices", "points"} {
 		_, _ = cfgDB.Exec(`ALTER TABLE ` + tbl + ` ADD COLUMN id TEXT NOT NULL DEFAULT ''`)
 	}
+	// Add folder_id to sheets (no-op if already present — fresh DBs already
+	// have it via the CREATE TABLE above).
+	_, _ = cfgDB.Exec(`ALTER TABLE sheets ADD COLUMN folder_id TEXT NOT NULL DEFAULT ''`)
+	// Add enabled to points, defaulting existing points to enabled (1) so
+	// upgrading never silently pauses polling that was already running.
+	_, _ = cfgDB.Exec(`ALTER TABLE points ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1`)
 
 	histDB, err := openDB(filepath.Join(dataDir, "history.db"), historyPragmas+historySchema)
 	if err != nil {
@@ -120,19 +165,23 @@ func Open(dataDir string) (*Store, error) {
 	}
 
 	s := &Store{
-		config:  cfgDB,
-		history: histDB,
-		flushCh: make(chan struct{}, 1),
-		done:    make(chan struct{}),
+		config:           cfgDB,
+		history:          histDB,
+		flushCh:          make(chan struct{}, 1),
+		done:             make(chan struct{}),
+		pendingValues:    make(map[string]*valueOp),
+		pendingOverrides: make(map[overrideKey]*overrideOp),
 	}
 	go s.flushLoop()
 	return s, nil
 }
 
-// Close flushes any buffered history rows and closes both databases.
+// Close flushes any buffered history rows and pending config writes, then
+// closes both databases.
 func (s *Store) Close() error {
 	close(s.done)
 	s.flushHistory()
+	s.flushConfig()
 	var errs []error
 	if err := s.config.Close(); err != nil {
 		errs = append(errs, err)
@@ -146,6 +195,15 @@ func (s *Store) Close() error {
 	return nil
 }
 
+// signalFlush nudges flushLoop to run immediately instead of waiting for the
+// next tick. Non-blocking — a flush is already pending if the channel is full.
+func (s *Store) signalFlush() {
+	select {
+	case s.flushCh <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Store) flushLoop() {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -153,8 +211,10 @@ func (s *Store) flushLoop() {
 		select {
 		case <-ticker.C:
 			s.flushHistory()
+			s.flushConfig()
 		case <-s.flushCh:
 			s.flushHistory()
+			s.flushConfig()
 		case <-s.done:
 			return
 		}
@@ -201,6 +261,97 @@ func (s *Store) flushHistory() {
 			return
 		}
 	}
+	_ = tx.Commit()
+}
+
+// flushConfig applies pending point-value/override upserts and deletes to
+// the config database in one transaction, mirroring flushHistory's
+// drain-buffer / requeue-on-error pattern.
+func (s *Store) flushConfig() {
+	s.mu.Lock()
+	if len(s.pendingValues) == 0 && len(s.pendingOverrides) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	values := s.pendingValues
+	overrides := s.pendingOverrides
+	s.pendingValues = make(map[string]*valueOp)
+	s.pendingOverrides = make(map[overrideKey]*overrideOp)
+	s.mu.Unlock()
+
+	requeue := func() {
+		s.mu.Lock()
+		for k, v := range values {
+			if _, ok := s.pendingValues[k]; !ok {
+				s.pendingValues[k] = v
+			}
+		}
+		for k, v := range overrides {
+			if _, ok := s.pendingOverrides[k]; !ok {
+				s.pendingOverrides[k] = v
+			}
+		}
+		s.mu.Unlock()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	tx, err := s.config.BeginTx(ctx, nil)
+	if err != nil {
+		requeue()
+		return
+	}
+
+	for path, op := range values {
+		if op.isDelete {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM point_values WHERE path=?`, path,
+			); err != nil {
+				_ = tx.Rollback()
+				requeue()
+				return
+			}
+			continue
+		}
+		b, err := json.Marshal(op.raw)
+		if err != nil {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT OR REPLACE INTO point_values(path, value_json) VALUES(?,?)`, path, string(b),
+		); err != nil {
+			_ = tx.Rollback()
+			requeue()
+			return
+		}
+	}
+
+	for k, op := range overrides {
+		if op.isDelete {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM point_overrides WHERE point_path=? AND priority=?`, k.path, k.priority,
+			); err != nil {
+				_ = tx.Rollback()
+				requeue()
+				return
+			}
+			continue
+		}
+		b, err := json.Marshal(op.raw)
+		if err != nil {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT OR REPLACE INTO point_overrides(point_path, priority, value_json) VALUES(?,?,?)`,
+			k.path, k.priority, string(b),
+		); err != nil {
+			_ = tx.Rollback()
+			requeue()
+			return
+		}
+	}
+
 	_ = tx.Commit()
 }
 

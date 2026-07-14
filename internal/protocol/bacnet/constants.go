@@ -95,6 +95,18 @@ const (
 	PDUAbort              byte = 0x70
 )
 
+// PDU control-octet flag bits (lower 4 bits of the first APDU byte), shared
+// by Confirmed-Request-PDU and Complex-ACK-PDU.
+const (
+	pduSegMask = 0x08 // segmented request/response
+	pduMORMask = 0x04 // more segments follow
+	pduSAMask  = 0x02 // segmented response accepted (Confirmed-Request only)
+)
+
+// maxSegmentsAccepted16 is the Confirmed-Request-PDU octet-2 max-segments-
+// accepted code for "accepts up to 16 segments" (top 3 bits of the byte).
+const maxSegmentsAccepted16 byte = 0x04
+
 // BVLC function codes.
 const (
 	BVLCType                    byte = 0x81

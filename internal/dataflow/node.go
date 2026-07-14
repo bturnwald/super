@@ -45,6 +45,19 @@ type Node interface {
 // a circular import between dataflow and engine.
 type PointWriter interface {
 	WritePoint(ctx context.Context, path string, v model.Value) error
+	// WritePointAtPriority writes at a specific BACnet priority level (1-16),
+	// used by the "point" node so its incoming link can target a priority
+	// other than the default 16 ("auto").
+	WritePointAtPriority(ctx context.Context, path string, v model.Value, priority uint8) error
+}
+
+// PointRegistrar is satisfied by the engine. It lets a "point" node ensure its
+// dedicated, fully-internal backing point exists (creating the hidden network/
+// device/point on first use), returning the canonical path. key is a stable
+// per-node identity (not shown to the user); name is the user-facing label
+// stored on the point for display purposes only.
+type PointRegistrar interface {
+	EnsurePoint(key, name string, valueType model.ValueType, enumSet []string, units string) (path string, err error)
 }
 
 // StartContext carries everything a Starter node might need to wire itself up.
@@ -58,6 +71,11 @@ type StartContext struct {
 	// CurrentValue returns the current raw value of a point by path.
 	// Used by PointRead to seed its initial output without waiting for a bus event.
 	CurrentValue func(path string) (any, bool)
+	// Registrar is used by the "point" node to create/look up its dedicated point.
+	Registrar PointRegistrar
+	// SheetID is the ID of the sheet being started — combined with a node's ID to
+	// build a deterministic, globally-unique identity for its backing point.
+	SheetID string
 }
 
 // Starter is implemented by nodes that need to set up subscriptions or goroutines

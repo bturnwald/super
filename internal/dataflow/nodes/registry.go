@@ -44,5 +44,6 @@ func init() {
 	registerLogicNodes(Default)
 	registerIONodes(Default)
 	registerGenNodes(Default)
+	registerPointNodes(Default)
 	dataflow.DefaultRegistry = Default
 }

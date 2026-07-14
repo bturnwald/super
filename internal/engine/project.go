@@ -145,6 +145,7 @@ func projectFromConfig(cfg projectConfig) (*Project, error) {
 					Units:      pc.Units,
 					EnumSet:    pc.EnumSet,
 					ScanRate:   time.Duration(pc.ScanRateMs) * time.Millisecond,
+					Enabled:    true,
 				}
 				if pt.Props == nil {
 					pt.Props = make(map[string]any)

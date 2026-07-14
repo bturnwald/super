@@ -3,11 +3,10 @@ import { Radio, ChevronRight, Loader2 } from 'lucide-react'
 import { useUpdateProject, useAddNetwork } from '../api/network'
 import { useQueryClient } from '@tanstack/react-query'
 
-type SeedChoice = 'bacnet-ip' | 'virtual' | 'none'
+type SeedChoice = 'bacnet-ip' | 'none'
 
 const SEED_OPTIONS: { id: SeedChoice; label: string; desc: string }[] = [
   { id: 'bacnet-ip', label: 'BACnet/IP',     desc: 'For field controllers, I/O modules, and BAS equipment' },
-  { id: 'virtual',  label: 'Virtual Points', desc: 'In-memory points for testing and logic — no hardware needed' },
   { id: 'none',     label: 'Skip for now',   desc: 'Add networks manually from the Network page' },
 ]
 
@@ -31,12 +30,6 @@ export default function Setup() {
           name: 'Main BACnet/IP',
           protocol: 'bacnet-ip',
           props: { port: parseInt(port, 10) || 47808 },
-        })
-      } else if (seed === 'virtual') {
-        await addNetwork({
-          name: 'Virtual Points',
-          protocol: 'virtual',
-          props: {},
         })
       }
       // Refetch project so SetupGate transitions to the main app.
