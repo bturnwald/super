@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"net"
 	"strings"
 	"sync"
@@ -58,17 +59,23 @@ func (bd *bacnetDev) acquire(ctx context.Context) error {
 
 func (bd *bacnetDev) release() { <-bd.sem }
 
+// defaultCOVLifetime is the COV subscription duration in seconds sent to
+// devices. Configurable via network prop "cov_lifetime". The renewal loop
+// fires at 80 % of this value so subscriptions never actually expire.
+const defaultCOVLifetime = uint32(3600)
+
 // Driver is a BACnet/IP implementation of protocol.Driver.
 // One Driver instance manages an entire BACnet/IP network — all devices
 // on that network communicate through a single shared UDP socket.
 type Driver struct {
-	client *Client
+	client     *Client
+	covLifetime uint32 // seconds; set in Connect from network props
 
 	mu   sync.RWMutex
 	devs map[string]*bacnetDev // devicePath → addressing
 
-	subMu   sync.Mutex
-	subs    map[string]*subscription // pointPath → subscription
+	subMu sync.Mutex
+	subs  map[string]*subscription // pointPath → subscription
 
 	nextPID uint32 // atomic, process ID counter for COV subscriptions
 
@@ -81,22 +88,28 @@ type subscription struct {
 	processID uint32
 	addr      *net.UDPAddr
 	cancel    context.CancelFunc
+	done      chan struct{} // closed when renewLoop exits
 }
 
 // NewDriver returns an uninitialised Driver. Call Connect before any other method.
 func NewDriver() *Driver {
 	return &Driver{
-		devs: make(map[string]*bacnetDev),
-		subs: make(map[string]*subscription),
+		covLifetime: defaultCOVLifetime,
+		devs:        make(map[string]*bacnetDev),
+		subs:        make(map[string]*subscription),
 	}
 }
 
 // Connect binds the UDP socket for this network.
-// Props: "port" (int, default 47808), "bbmd" (string "host:port"), "fd_ttl" (int seconds, default 60).
+// Props: "port" (int, default 47808), "bbmd" (string "host:port"), "fd_ttl" (int seconds, default 60),
+// "cov_lifetime" (int seconds, default 3600).
 func (d *Driver) Connect(ctx context.Context, network *model.Network) error {
 	port := DefaultPort
 	if p, err := anyToUint32(network.Props["port"]); err == nil && p > 0 {
 		port = int(p)
+	}
+	if lt, err := anyToUint32(network.Props["cov_lifetime"]); err == nil && lt > 0 {
+		d.covLifetime = lt
 	}
 
 	client, err := NewClient(port)
@@ -177,10 +190,17 @@ func (d *Driver) AddDevice(dev *model.Device) error {
 	d.devs[dev.Path] = bdev
 	d.mu.Unlock()
 
-	// For manually-added devices (max_apdu not in props), query it from the device.
-	// This runs in the background so AddDevice returns immediately.
+	// For manually-added devices (max_apdu not in props), query it from the
+	// device. Attempt a synchronous short-timeout fetch first so the first
+	// poll uses the real APDU size; fall back to a background retry if that
+	// fails (e.g. device is temporarily unreachable at add time).
 	if maxAPDU == 0 && d.client != nil {
-		safeguard.Go("bacnet.fetchMaxAPDU", func() { d.fetchMaxAPDU(bdev) })
+		syncCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		d.fetchMaxAPDUCtx(syncCtx, bdev)
+		cancel()
+		if atomic.LoadUint32(&bdev.maxAPDU) == 0 {
+			safeguard.Go("bacnet.fetchMaxAPDU", func() { d.fetchMaxAPDU(bdev) })
+		}
 	}
 	return nil
 }
@@ -234,7 +254,7 @@ func (d *Driver) Subscribe(ctx context.Context, p *model.Point, ch chan<- model.
 	}
 
 	processID := atomic.AddUint32(&d.nextPID, 1)
-	const lifetime = uint32(3600)
+	lifetime := d.covLifetime
 
 	d.client.RegisterCOVHandler(processID, func(notif COVNotification) {
 		for _, val := range notif.Values {
@@ -256,19 +276,23 @@ func (d *Driver) Subscribe(ctx context.Context, p *model.Point, ch chan<- model.
 	}
 
 	subCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 
 	d.subMu.Lock()
 	if old, ok := d.subs[p.Path]; ok {
 		old.cancel()
+		// Don't wait for the old renewLoop here; it will unsubscribe itself on ctx.Done.
 	}
-	d.subs[p.Path] = &subscription{processID: processID, addr: dev.addr, cancel: cancel}
+	d.subs[p.Path] = &subscription{processID: processID, addr: dev.addr, cancel: cancel, done: done}
 	d.subMu.Unlock()
 
-	safeguard.Go("bacnet.renewLoop", func() { d.renewLoop(subCtx, dev.addr, processID, obj, lifetime, dev.route()) })
+	safeguard.Go("bacnet.renewLoop", func() { d.renewLoop(subCtx, dev.addr, processID, obj, lifetime, dev.route(), done) })
 	return nil
 }
 
-// Unsubscribe cancels an active COV subscription.
+// Unsubscribe cancels an active COV subscription and waits for the renewal
+// goroutine to exit (up to 5 s) so state is fully cleaned up before the
+// caller proceeds.
 func (d *Driver) Unsubscribe(ctx context.Context, p *model.Point) error {
 	d.subMu.Lock()
 	sub, ok := d.subs[p.Path]
@@ -278,6 +302,11 @@ func (d *Driver) Unsubscribe(ctx context.Context, p *model.Point) error {
 	d.subMu.Unlock()
 	if ok {
 		sub.cancel()
+		select {
+		case <-sub.done:
+		case <-time.After(5 * time.Second):
+			log.Printf("bacnet: Unsubscribe %q: renewLoop did not exit within 5 s", p.Path)
+		}
 	}
 	return nil
 }
@@ -380,13 +409,49 @@ func (d *Driver) BrowseObjects(ctx context.Context, devicePath string) ([]protoc
 	return result, nil
 }
 
+// FetchObjectName reads the ObjectName property for a single BACnet point and
+// returns it as a string. Returns ("", nil) if the value is not a string type.
+// Useful for populating a point's display name on add without a full browse.
+func (d *Driver) FetchObjectName(ctx context.Context, p *model.Point) (string, error) {
+	d.mu.RLock()
+	dev := d.devs[p.DevicePath]
+	d.mu.RUnlock()
+	if dev == nil {
+		return "", fmt.Errorf("bacnet: device %q not registered", p.DevicePath)
+	}
+	obj, _, err := pointAddress(p)
+	if err != nil {
+		return "", err
+	}
+	result, err := d.client.ReadProperty(ctx, dev.addr, obj, PropObjectName, -1, dev.route())
+	if err != nil {
+		return "", err
+	}
+	v, err := decodeValue(result.Value)
+	if err != nil {
+		return "", err
+	}
+	if s, ok := v.Raw.(string); ok {
+		return s, nil
+	}
+	return "", nil
+}
+
 // ---- Internal ----
 
-// fetchMaxAPDU queries PropMaxAPDULength from the device object and stores the result
-// atomically in bdev.maxAPDU. Called in a goroutine from AddDevice when max_apdu is absent.
+// fetchMaxAPDU queries PropMaxAPDULength from the device with a 5 s timeout.
+// Called in a background goroutine from AddDevice as a fallback when the
+// synchronous attempt fails.
 func (d *Driver) fetchMaxAPDU(bdev *bacnetDev) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	d.fetchMaxAPDUCtx(ctx, bdev)
+}
+
+// fetchMaxAPDUCtx reads PropMaxAPDULength from the device object and stores
+// the result atomically in bdev.maxAPDU. No-op on error; the conservative
+// 480-byte fallback in rpmChunkSize handles the unknown case.
+func (d *Driver) fetchMaxAPDUCtx(ctx context.Context, bdev *bacnetDev) {
 	obj := ObjectID{Type: Device, Instance: bdev.instance}
 	result, err := d.client.ReadProperty(ctx, bdev.addr, obj, PropMaxAPDULength, -1, bdev.route())
 	if err != nil {
@@ -445,16 +510,43 @@ func (d *Driver) renewFDRegistration(ctx context.Context) {
 	}
 }
 
-func (d *Driver) renewLoop(ctx context.Context, addr *net.UDPAddr, processID uint32, obj ObjectID, lifetime uint32, route *Routing) {
-	interval := time.Duration(float64(lifetime)*0.8) * time.Second
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+// renewLoop periodically re-sends the COV subscription request so it never
+// expires. On consecutive renewal failures it backs off exponentially (capped
+// at 1 minute) and logs a warning after 3 consecutive failures. On success
+// after backoff it resets to the normal 80 %-of-lifetime interval. done is
+// closed when the loop exits, allowing Unsubscribe to synchronise.
+func (d *Driver) renewLoop(ctx context.Context, addr *net.UDPAddr, processID uint32, obj ObjectID, lifetime uint32, route *Routing, done chan struct{}) {
+	defer close(done)
+
+	baseInterval := time.Duration(float64(lifetime)*0.8) * time.Second
+	current := baseInterval
+	consecutive := 0
+
+	timer := time.NewTimer(current)
+	defer timer.Stop()
+
 	for {
 		select {
-		case <-ticker.C:
+		case <-timer.C:
 			safeguard.Try("bacnet.renewLoop.tick", func() {
-				_ = d.client.SubscribeCOV(ctx, addr, processID, obj, false, false, lifetime, route)
+				if err := d.client.SubscribeCOV(ctx, addr, processID, obj, false, false, lifetime, route); err != nil {
+					consecutive++
+					if consecutive == 3 {
+						log.Printf("bacnet: COV subscription (pid=%d) lost after 3 consecutive renewal failures: %v", processID, err)
+					}
+					current *= 2
+					if current > time.Minute {
+						current = time.Minute
+					}
+				} else {
+					if consecutive >= 3 {
+						log.Printf("bacnet: COV subscription (pid=%d) renewed successfully", processID)
+					}
+					consecutive = 0
+					current = baseInterval
+				}
 			})
+			timer.Reset(current)
 		case <-ctx.Done():
 			_ = d.client.SubscribeCOV(context.Background(), addr, processID, obj, true, false, 0, route)
 			d.client.UnregisterCOVHandler(processID)
@@ -598,15 +690,18 @@ func writePriority(p *model.Point) uint8 {
 // ---- RPM helpers ----
 
 // rpmChunkSize returns how many RPM objects to batch per request given the device's MaxAPDU.
-// Each object response is estimated at ~20 bytes per property + 8 bytes per object overhead.
+// Each object property response is estimated at ~12 bytes: object ID (5) + property specifier
+// (3) + value tag header + data (4). This is intentionally conservative — complex or string
+// values are larger — so we err on the side of smaller chunks to avoid over-filling the
+// response buffer and triggering truncation or segmentation.
 // When maxAPDU is 0 (unknown), a conservative 480-byte default is used.
 func rpmChunkSize(maxAPDU uint32) int {
 	if maxAPDU == 0 {
 		maxAPDU = 480
 	}
-	n := (int(maxAPDU) - 30) / 20
-	if n < 5 {
-		return 5
+	n := (int(maxAPDU) - 30) / 12
+	if n < 1 {
+		return 1
 	}
 	if n > 100 {
 		return 100

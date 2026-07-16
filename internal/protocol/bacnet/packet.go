@@ -95,7 +95,10 @@ func ParsePacket(raw []byte) (Packet, error) {
 	}
 
 	fn := raw[1]
-	// length := binary.BigEndian.Uint16(raw[2:4]) // could validate
+	bvlcLen := int(raw[2])<<8 | int(raw[3])
+	if bvlcLen != len(raw) {
+		return Packet{}, fmt.Errorf("BVLC length mismatch: header=%d actual=%d", bvlcLen, len(raw))
+	}
 
 	// NPDU starts at offset 4 for Unicast/Broadcast.
 	// Forwarded NPDU has an extra 6-byte B/IP address (4 IP + 2 port) before the NPDU.
@@ -105,6 +108,7 @@ func ParsePacket(raw []byte) (Packet, error) {
 		if len(raw) < 10 {
 			return Packet{}, fmt.Errorf("forwarded NPDU too short")
 		}
+		// The 6-byte B/IP address is 4 bytes IPv4 + 2 bytes port — validate exact size.
 		originalSource = &net.UDPAddr{
 			IP:   net.IP(append([]byte(nil), raw[4:8]...)),
 			Port: int(raw[8])<<8 | int(raw[9]),

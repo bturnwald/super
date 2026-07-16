@@ -205,6 +205,7 @@ func (c *Client) Request(ctx context.Context, addr *net.UDPAddr, apdu []byte, ro
 
 	defer func() {
 		c.mu.Lock()
+		p.segs = nil // release any partial reassembly memory immediately
 		delete(c.inflight, invokeID)
 		c.mu.Unlock()
 	}()

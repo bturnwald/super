@@ -8,6 +8,7 @@ import (
 	"bas-supervisor/internal/safeguard"
 	"bas-supervisor/internal/store"
 	"bas-supervisor/internal/sysrestart"
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -288,7 +289,11 @@ func makeAddNetwork(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			return
 		}
 		if st != nil {
-			_ = st.SaveNetwork(n)
+			if err := st.SaveNetwork(n); err != nil {
+				log.Printf("store: SaveNetwork %q: %v", n.Path, err)
+				writeError(w, http.StatusInternalServerError, "network created but failed to persist: "+err.Error())
+				return
+			}
 		}
 		writeJSON(w, http.StatusCreated, toNetworkResponse(n, eng.Registry()))
 	}
@@ -323,7 +328,11 @@ func makeUpdateNetwork(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			return
 		}
 		if st != nil {
-			_ = st.SaveNetwork(updated)
+			if err := st.SaveNetwork(updated); err != nil {
+				log.Printf("store: SaveNetwork %q: %v", updated.Path, err)
+				writeError(w, http.StatusInternalServerError, "network updated but failed to persist: "+err.Error())
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, toNetworkResponse(updated, eng.Registry()))
 	}
@@ -337,7 +346,9 @@ func makeRemoveNetwork(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			return
 		}
 		if st != nil {
-			_ = st.DeleteNetwork(path)
+			if err := st.DeleteNetwork(path); err != nil {
+				log.Printf("store: DeleteNetwork %q: %v", path, err)
+			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -400,7 +411,11 @@ func makeAddDevice(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			return
 		}
 		if st != nil {
-			_ = st.SaveDevice(dev)
+			if err := st.SaveDevice(dev); err != nil {
+				log.Printf("store: SaveDevice %q: %v", dev.Path, err)
+				writeError(w, http.StatusInternalServerError, "device created but failed to persist: "+err.Error())
+				return
+			}
 		}
 		writeJSON(w, http.StatusCreated, toDeviceResponse(dev, eng.Registry(), false))
 	}
@@ -414,7 +429,9 @@ func makeRemoveDevice(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			return
 		}
 		if st != nil {
-			_ = st.DeleteDevice(path)
+			if err := st.DeleteDevice(path); err != nil {
+				log.Printf("store: DeleteDevice %q: %v", path, err)
+			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -621,8 +638,22 @@ func makeAddPoint(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		// If no name was supplied, try to read ObjectName from the device so
+		// operators don't have to name every point manually. Non-fatal: if the
+		// device is offline or doesn't support it, the point keeps the empty name.
+		if pt.Name == "" {
+			nameCtx, nameCancel := context.WithTimeout(r.Context(), 5*time.Second)
+			if name, err := eng.FetchObjectName(nameCtx, pt); err == nil && name != "" {
+				pt.Name = name
+			}
+			nameCancel()
+		}
 		if st != nil {
-			_ = st.SavePoint(pt)
+			if err := st.SavePoint(pt); err != nil {
+				log.Printf("store: SavePoint %q: %v", pt.Path, err)
+				writeError(w, http.StatusInternalServerError, "point created but failed to persist: "+err.Error())
+				return
+			}
 		}
 		writeJSON(w, http.StatusCreated, toPointResponse(pt))
 	}
@@ -679,7 +710,11 @@ func makeUpdatePoint(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			}
 		}
 		if st != nil {
-			_ = st.SavePoint(pt)
+			if err := st.SavePoint(pt); err != nil {
+				log.Printf("store: SavePoint %q: %v", pt.Path, err)
+				writeError(w, http.StatusInternalServerError, "point updated but failed to persist: "+err.Error())
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, toPointResponse(pt))
 	}
@@ -693,8 +728,10 @@ func makeRemovePoint(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			return
 		}
 		if st != nil {
-			_ = st.DeletePoint(pointPath)
-			_ = st.DeletePointValue(pointPath)
+			if err := st.DeletePoint(pointPath); err != nil {
+				log.Printf("store: DeletePoint %q: %v", pointPath, err)
+			}
+			_ = st.DeletePointValue(pointPath) // fire-and-forget; async flush
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -838,8 +875,15 @@ func makeAddSheet(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			return
 		}
 		if st != nil {
-			if payload, err := json.Marshal(&s); err == nil {
-				_ = st.SaveSheet(s.ID, s.Name, s.FolderID, string(payload))
+			payload, err := json.Marshal(&s)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "marshal sheet: "+err.Error())
+				return
+			}
+			if err := st.SaveSheet(s.ID, s.Name, s.FolderID, string(payload)); err != nil {
+				log.Printf("store: SaveSheet %q: %v", s.ID, err)
+				writeError(w, http.StatusInternalServerError, "sheet created but failed to persist: "+err.Error())
+				return
 			}
 		}
 		writeJSON(w, http.StatusCreated, sheetSummaryResponse{ID: s.ID, Name: s.Name, FolderID: s.FolderID})
@@ -851,7 +895,9 @@ func makeRemoveSheet(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 		id := chi.URLParam(r, "id")
 		eng.RemoveSheet(id)
 		if st != nil {
-			_ = st.DeleteSheet(id)
+			if err := st.DeleteSheet(id); err != nil {
+				log.Printf("store: DeleteSheet %q: %v", id, err)
+			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -879,8 +925,15 @@ func makeUpdateSheet(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 			return
 		}
 		if st != nil {
-			if payload, err := json.Marshal(&s); err == nil {
-				_ = st.SaveSheet(s.ID, s.Name, s.FolderID, string(payload))
+			payload, err := json.Marshal(&s)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "marshal sheet: "+err.Error())
+				return
+			}
+			if err := st.SaveSheet(s.ID, s.Name, s.FolderID, string(payload)); err != nil {
+				log.Printf("store: SaveSheet %q: %v", s.ID, err)
+				writeError(w, http.StatusInternalServerError, "sheet updated but failed to persist: "+err.Error())
+				return
 			}
 		}
 		writeJSON(w, http.StatusOK, sheetSummaryResponse{ID: s.ID, Name: s.Name, FolderID: s.FolderID})
@@ -908,8 +961,15 @@ func makeMoveSheet(eng *engine.Engine, st *store.Store) http.HandlerFunc {
 		}
 		s.FolderID = body.FolderID
 		if st != nil {
-			if payload, err := json.Marshal(s); err == nil {
-				_ = st.SaveSheet(s.ID, s.Name, s.FolderID, string(payload))
+			payload, err := json.Marshal(s)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "marshal sheet: "+err.Error())
+				return
+			}
+			if err := st.SaveSheet(s.ID, s.Name, s.FolderID, string(payload)); err != nil {
+				log.Printf("store: SaveSheet %q (move): %v", s.ID, err)
+				writeError(w, http.StatusInternalServerError, "sheet moved but failed to persist: "+err.Error())
+				return
 			}
 		}
 		writeJSON(w, http.StatusOK, sheetSummaryResponse{ID: s.ID, Name: s.Name, FolderID: s.FolderID})

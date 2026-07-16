@@ -96,6 +96,11 @@ func (p *devicePoller) pollGroup(ctx context.Context, rate time.Duration, points
 	}
 }
 
+// pollTimeout caps how long a single poll round may block waiting for
+// device responses. This prevents a slow or hung controller from starving
+// other scan-rate groups sharing the same goroutine budget.
+const pollTimeout = 30 * time.Second
+
 func (p *devicePoller) pollAndPublish(ctx context.Context, points []*model.Point) {
 	p.backoffMu.Lock()
 	skip := p.inBackoff && time.Now().Before(p.nextEligible)
@@ -117,7 +122,10 @@ func (p *devicePoller) pollAndPublish(ctx context.Context, points []*model.Point
 		return
 	}
 
-	values, err := p.driver.ReadPoints(ctx, active)
+	pollCtx, cancel := context.WithTimeout(ctx, pollTimeout)
+	defer cancel()
+
+	values, err := p.driver.ReadPoints(pollCtx, active)
 	if err != nil {
 		for _, pt := range active {
 			fv := model.FaultValue()

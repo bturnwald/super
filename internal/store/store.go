@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"path/filepath"
 	"sync"
 	"time"
@@ -12,10 +13,14 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// defaultHistoryRetention is how long history rows are kept before being
+// trimmed. The trim runs hourly inside flushLoop.
+const defaultHistoryRetention = 90 * 24 * time.Hour
+
 const (
 	configPragmas = `
 PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
+PRAGMA synchronous=FULL;
 PRAGMA foreign_keys=ON;
 PRAGMA busy_timeout=5000;
 `
@@ -85,6 +90,10 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT ''
 );
+
+CREATE INDEX IF NOT EXISTS idx_devices_network ON devices(network_path);
+CREATE INDEX IF NOT EXISTS idx_points_device   ON points(device_path);
+CREATE INDEX IF NOT EXISTS idx_point_values_path ON point_values(path);
 `
 
 	historySchema = `
@@ -103,6 +112,8 @@ CREATE INDEX IF NOT EXISTS idx_history_point_ts ON history(point_path, ts DESC);
 type Store struct {
 	config  *sql.DB
 	history *sql.DB
+
+	historyRetention time.Duration // how long to keep history rows; default 90 days
 
 	mu      sync.Mutex
 	buf     []historyRow
@@ -167,6 +178,7 @@ func Open(dataDir string) (*Store, error) {
 	s := &Store{
 		config:           cfgDB,
 		history:          histDB,
+		historyRetention: defaultHistoryRetention,
 		flushCh:          make(chan struct{}, 1),
 		done:             make(chan struct{}),
 		pendingValues:    make(map[string]*valueOp),
@@ -206,7 +218,9 @@ func (s *Store) signalFlush() {
 
 func (s *Store) flushLoop() {
 	ticker := time.NewTicker(time.Second)
+	trimTicker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
+	defer trimTicker.Stop()
 	for {
 		select {
 		case <-ticker.C:
@@ -215,6 +229,11 @@ func (s *Store) flushLoop() {
 		case <-s.flushCh:
 			s.flushHistory()
 			s.flushConfig()
+		case <-trimTicker.C:
+			cutoff := time.Now().Add(-s.historyRetention)
+			if err := s.TrimHistory("", cutoff); err != nil {
+				log.Printf("store: trim history: %v", err)
+			}
 		case <-s.done:
 			return
 		}

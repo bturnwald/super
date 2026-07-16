@@ -8,6 +8,8 @@ import (
 	"bas-supervisor/internal/store"
 	"context"
 	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -29,6 +31,7 @@ func NewServer(eng *engine.Engine, b *bus.Bus, st *store.Store, diagBuf *diag.Ri
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.RealIP)
 	r.Use(corsHeaders)
+	r.Use(maxBodySize(1 << 20)) // 1 MiB limit on all request bodies
 
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Get("/health", makeHealth())
@@ -119,17 +122,44 @@ func (s *Server) Start(ctx context.Context) error {
 	return nil
 }
 
-// corsHeaders adds permissive CORS headers suitable for local development.
-// Restrict AllowedOrigins before going to production.
+// corsHeaders adds CORS headers only for origins listed in the ALLOWED_ORIGINS
+// environment variable (comma-separated). In production the SPA is served from
+// the same origin so no CORS header is needed. For local development set:
+//
+//	ALLOWED_ORIGINS=http://localhost:5173
 func corsHeaders(next http.Handler) http.Handler {
+	allowed := make(map[string]bool)
+	for _, o := range strings.Split(os.Getenv("ALLOWED_ORIGINS"), ",") {
+		o = strings.TrimSpace(o)
+		if o != "" {
+			allowed[o] = true
+		}
+	}
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, PUT, PATCH, POST, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		origin := r.Header.Get("Origin")
+		if origin != "" && allowed[origin] {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET, PUT, PATCH, POST, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// maxBodySize returns middleware that limits request body size to limit bytes.
+// Returns 413 Request Entity Too Large if the client sends more.
+func maxBodySize(limit int64) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, limit)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }

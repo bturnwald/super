@@ -543,6 +543,30 @@ func (e *Engine) Discover(ctx context.Context, networkPath string) ([]*model.Dev
 	return disc.Discover(ctx)
 }
 
+// FetchObjectName reads the BACnet ObjectName property for a point and returns
+// it as a string, or ("", nil) if the driver does not support it or the
+// property is not a string. Used to auto-populate the point name on add.
+func (e *Engine) FetchObjectName(ctx context.Context, pt *model.Point) (string, error) {
+	dev, ok := e.registry.Device(pt.DevicePath)
+	if !ok {
+		return "", fmt.Errorf("engine: device %q not found", pt.DevicePath)
+	}
+	e.mu.RLock()
+	ns := e.networkStates[dev.NetworkPath]
+	e.mu.RUnlock()
+	if ns == nil {
+		return "", nil // network not connected; skip silently
+	}
+	type objectNameFetcher interface {
+		FetchObjectName(ctx context.Context, pt *model.Point) (string, error)
+	}
+	f, ok := ns.driver.(objectNameFetcher)
+	if !ok {
+		return "", nil // driver doesn't support object name reads
+	}
+	return f.FetchObjectName(ctx, pt)
+}
+
 // BrowseObjects reads the object list from a device.
 func (e *Engine) BrowseObjects(ctx context.Context, devicePath string) ([]protocol.DiscoveredObject, error) {
 	dev, ok := e.registry.Device(devicePath)

@@ -137,7 +137,9 @@ func (c *Client) handle(msg ClientMessage) {
 			c.sendError("write requires path and value")
 			return
 		}
-		if err := c.hub.eng.WritePoint(context.Background(), msg.Path, model.NewValue(msg.Value)); err != nil {
+		writeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := c.hub.eng.WritePoint(writeCtx, msg.Path, model.NewValue(msg.Value)); err != nil {
 			c.sendError(err.Error())
 		}
 

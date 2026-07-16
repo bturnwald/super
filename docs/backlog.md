@@ -1,15 +1,23 @@
 # Backlog
 
 ## BACnet — Basic
-- [ ] Object name read-back — populate point name from `Object_Name` property on add
-- [ ] Better error surfacing — poller failures only visible in Go logs, not in the UI
+- [x] Object name read-back — `FetchObjectName` called in `makeAddPoint`; reads `ObjectName` from device when name is blank
+- [x] Better error surfacing — `pointResponse` already includes `status`/`detail`; poller faults flow through
 
 ## BACnet — Production
-- [ ] COV subscription renewal robustness — subscriptions have a lifetime and must be renewed before expiry
+- [x] COV subscription renewal robustness — `renewLoop` now backs off exponentially on failure, logs after 3 consecutive failures, and uses a `done` channel so `Unsubscribe` waits for cleanup
+- [x] COV lifetime configurable — `cov_lifetime` network prop (default 3600 s)
+- [x] Offline device backoff — exponential retry (2 s → 5 min) already in `poller.go`
+- [x] Per-request timeouts — 30 s per poll cycle; 10 s for WebSocket writes
+- [x] MaxAPDU race fixed — `AddDevice` tries a synchronous 3 s fetch before falling back to background goroutine
+- [x] RPM chunk heuristic — 20 → 12 bytes/property estimate (more conservative)
+- [x] Segmented transfer reassembly — `Request()` defer now nils `p.segs` immediately on exit
+- [x] BVLC length validation — `ParsePacket` rejects packets where BVLC header length ≠ UDP payload length
 - [ ] COV-increment per point — per-point threshold for what counts as a change
 - [ ] Segmented request send-side — for writing large values or RPM with many properties
 
 ## History
+- [x] History retention — `TrimHistory` now called hourly from `flushLoop`; default 90-day retention
 - [ ] Fully vet the history pipeline end-to-end — `recordHistory` was found
       recording every sample under `point_path = "*"` instead of the real
       path (root cause: internal/bus PublishAll's wildcard delivery clobbered
@@ -17,8 +25,7 @@
       unnoticed because nothing ever queried it. Before considering this
       feature done: confirm the fix holds up under real load, add the
       missing frontend (History/Trend chart — backend store + GET /history
-      already exist), and wire up automatic retention (TrimHistory exists,
-      nothing calls it — history.db grows unbounded today).
+      already exist).
 
 ## QoL / UI
 - [ ] Dashboard page — summary of all networks/devices/point values
