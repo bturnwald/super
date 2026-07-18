@@ -42,8 +42,13 @@ func (b *Bus) Publish(path string, v model.Value) {
 // wildcard subscribers still see each event's true original path rather
 // than the literal "*" they're registered under. See PublishAll.
 func (b *Bus) deliver(subKey string, e Event) {
+	// Copy the slice under the read lock so concurrent Unsubscribe calls that
+	// modify the backing array (via append(list[:i], list[i+1:]...)) cannot
+	// race with our iteration below.
 	b.mu.RLock()
-	subs := b.subs[subKey]
+	orig := b.subs[subKey]
+	subs := make([]*subscription, len(orig))
+	copy(subs, orig)
 	b.mu.RUnlock()
 
 	for _, s := range subs {

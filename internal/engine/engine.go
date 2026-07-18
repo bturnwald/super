@@ -35,15 +35,18 @@ func IsInternalPath(path string) bool {
 	return path == internalNetworkPath || strings.HasPrefix(path, internalNetworkPath+"/")
 }
 
-// networkState holds the live driver for one connected network.
+// networkState holds the live driver and poll scheduler for one connected network.
 type networkState struct {
-	driver protocol.Driver
+	driver    protocol.Driver
+	scheduler *pollScheduler
+	cancel    context.CancelFunc // cancels the network-scoped context (stops scheduler)
 }
 
-// deviceState holds the running poller for one device.
+// deviceState holds the per-device cancel func and WaitGroup for COV forwarder goroutines.
+// Scan-group polling is now managed by the network's pollScheduler, not by goroutines here.
 type deviceState struct {
 	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	wg     sync.WaitGroup // waits for COV forwarder goroutines only
 }
 
 // Engine is the top-level supervisor orchestrator.
@@ -148,22 +151,22 @@ func (e *Engine) Stop() {
 	}
 
 	e.mu.Lock()
-	states := make([]*deviceState, 0, len(e.deviceStates))
-	for _, s := range e.deviceStates {
-		states = append(states, s)
-	}
+	oldStates := e.deviceStates
 	e.deviceStates = make(map[string]*deviceState)
-	nets := make([]*networkState, 0, len(e.networkStates))
-	for _, ns := range e.networkStates {
-		nets = append(nets, ns)
-	}
+	oldNets := e.networkStates
 	e.networkStates = make(map[string]*networkState)
 	e.mu.Unlock()
 
-	for _, s := range states {
+	// Wait for COV forwarder goroutines (cancelled via e.cancel → devCtx).
+	for _, s := range oldStates {
 		s.wg.Wait()
 	}
-	for _, ns := range nets {
+	// Wait for per-network scheduler goroutines (cancelled via e.cancel → netCtx),
+	// then close the driver.
+	for _, ns := range oldNets {
+		if ns.scheduler != nil {
+			ns.scheduler.stop()
+		}
 		_ = ns.driver.Close()
 	}
 
@@ -198,12 +201,18 @@ func (e *Engine) UpdateNetwork(n *model.Network) error {
 		e.stopDevicePoller(dev.Path)
 	}
 
-	// Close the old driver.
+	// Cancel the old network's scheduler context, wait for it, then close the driver.
 	e.mu.Lock()
 	old := e.networkStates[n.Path]
 	delete(e.networkStates, n.Path)
 	e.mu.Unlock()
 	if old != nil {
+		if old.cancel != nil {
+			old.cancel()
+		}
+		if old.scheduler != nil {
+			old.scheduler.stop()
+		}
 		_ = old.driver.Close()
 	}
 
@@ -243,6 +252,12 @@ func (e *Engine) RemoveNetwork(path string) error {
 	e.registry.RemoveNetwork(path)
 
 	if ns != nil {
+		if ns.cancel != nil {
+			ns.cancel()
+		}
+		if ns.scheduler != nil {
+			ns.scheduler.stop()
+		}
 		return ns.driver.Close()
 	}
 	return nil
@@ -652,7 +667,7 @@ func (e *Engine) SetProjectName(name string) {
 // executors, and clears the registry. The engine context remains alive so
 // AddNetwork/AddDevice/AddPoint can be called immediately after.
 func (e *Engine) Reset(projectName string) {
-	// Stop device pollers (waits for each goroutine to exit).
+	// Stop device pollers (cancels COV goroutines, removes from schedulers).
 	e.mu.Lock()
 	paths := make([]string, 0, len(e.deviceStates))
 	for path := range e.deviceStates {
@@ -663,13 +678,20 @@ func (e *Engine) Reset(projectName string) {
 		e.stopDevicePoller(path)
 	}
 
-	// Close all network drivers.
+	// Cancel network contexts, stop schedulers, close drivers.
 	e.mu.Lock()
-	for _, ns := range e.networkStates {
-		_ = ns.driver.Close()
-	}
+	oldNets := e.networkStates
 	e.networkStates = make(map[string]*networkState)
 	e.mu.Unlock()
+	for _, ns := range oldNets {
+		if ns.cancel != nil {
+			ns.cancel()
+		}
+		if ns.scheduler != nil {
+			ns.scheduler.stop()
+		}
+		_ = ns.driver.Close()
+	}
 
 	// Stop all sheet executors.
 	e.sheetMu.Lock()
@@ -701,8 +723,15 @@ func (e *Engine) connectNetwork(ctx context.Context, n *model.Network) error {
 	if err := driver.Connect(ctx, n); err != nil {
 		return err
 	}
+	// Each network gets its own context so its scheduler can be stopped independently
+	// (e.g. UpdateNetwork) without cancelling the whole engine.
+	netCtx, netCancel := context.WithCancel(ctx)
 	e.mu.Lock()
-	e.networkStates[n.Path] = &networkState{driver: driver}
+	e.networkStates[n.Path] = &networkState{
+		driver:    driver,
+		scheduler: newPollScheduler(netCtx),
+		cancel:    netCancel,
+	}
 	e.mu.Unlock()
 	return nil
 }
@@ -722,20 +751,38 @@ func (e *Engine) registerAndPollDevice(dev *model.Device) error {
 
 func (e *Engine) startDevicePoller(dev *model.Device, driver protocol.Driver) error {
 	points := e.registry.PointsForDevice(dev.Path)
+	poller := newDevicePoller(driver, dev.Path, points, e.bus)
+
 	devCtx, cancel := context.WithCancel(e.ctx)
 	state := &deviceState{cancel: cancel}
-	state.wg.Add(1)
-	go func() {
-		defer state.wg.Done()
-		newDevicePoller(driver, dev.Path, points, e.bus).run(devCtx)
-	}()
+
+	// COV subscriptions are still event-driven; each needs its own goroutine.
+	for _, pt := range poller.covPoints {
+		ch := make(chan model.Value, 16)
+		if err := driver.Subscribe(devCtx, pt, ch); err == nil {
+			state.wg.Add(1)
+			go func(point *model.Point) {
+				defer state.wg.Done()
+				poller.forwardCOV(devCtx, point, ch)
+			}(pt)
+		}
+	}
+
+	// Scan-group polling is handled by the network's shared worker pool.
+	e.mu.RLock()
+	ns := e.networkStates[dev.NetworkPath]
+	e.mu.RUnlock()
+	if ns != nil {
+		ns.scheduler.addDevice(dev.Path, poller, devCtx)
+	}
+
 	e.mu.Lock()
 	e.deviceStates[dev.Path] = state
 	e.mu.Unlock()
 	return nil
 }
 
-func (e *Engine) stopDevicePoller(path string) *deviceState {
+func (e *Engine) stopDevicePoller(path string) {
 	e.mu.Lock()
 	state, ok := e.deviceStates[path]
 	if ok {
@@ -743,11 +790,24 @@ func (e *Engine) stopDevicePoller(path string) *deviceState {
 	}
 	e.mu.Unlock()
 	if !ok {
-		return nil
+		return
 	}
+	// Cancel device context: interrupts in-flight polls and COV forwarders.
 	state.cancel()
+
+	// Remove scan jobs from the scheduler heap immediately for heap cleanliness.
+	dev, devOK := e.registry.Device(path)
+	if devOK {
+		e.mu.RLock()
+		ns := e.networkStates[dev.NetworkPath]
+		e.mu.RUnlock()
+		if ns != nil {
+			ns.scheduler.removeDevice(path)
+		}
+	}
+
+	// Wait for COV forwarder goroutines to exit.
 	state.wg.Wait()
-	return state
 }
 
 func (e *Engine) restartDevicePoller(devicePath string) error {
@@ -760,7 +820,7 @@ func (e *Engine) restartDevicePoller(devicePath string) error {
 	ns := e.networkStates[dev.NetworkPath]
 	e.mu.RUnlock()
 	if ns == nil {
-		return nil // engine not started or network removed
+		return nil
 	}
 	return e.startDevicePoller(dev, ns.driver)
 }

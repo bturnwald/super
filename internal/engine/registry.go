@@ -142,19 +142,17 @@ func (r *Registry) AllDevices() []*model.Device {
 	return out
 }
 
-// AllPoints returns every point grouped by network/device in stable registration order.
+// AllPoints returns every registered point. Order is not guaranteed; callers that
+// need a stable sort (e.g. API responses) should sort by path after calling.
+// This is a flat O(N) range over the points map — avoids the three-level nested
+// loop over networkOrder → networkDevices → devicePoints that the old implementation
+// used, which serialised all readers under one lock for much longer than necessary.
 func (r *Registry) AllPoints() []*model.Point {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make([]*model.Point, 0, len(r.points))
-	for _, netPath := range r.networkOrder {
-		for _, devPath := range r.networkDevices[netPath] {
-			for _, ptPath := range r.devicePoints[devPath] {
-				if p, ok := r.points[ptPath]; ok {
-					out = append(out, p)
-				}
-			}
-		}
+	for _, p := range r.points {
+		out = append(out, p)
 	}
 	return out
 }

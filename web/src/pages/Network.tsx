@@ -1334,15 +1334,6 @@ function SidebarTree({
                 </div>
 
                 <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0">
-                  {isHttp && (
-                    <button
-                      onClick={e => { e.stopPropagation(); onAddHttp(net.path) }}
-                      className="p-1 text-indigo-500 hover:text-indigo-700 hover:bg-indigo-50 rounded transition-colors"
-                      title="Add service"
-                    >
-                      <Plus size={11} />
-                    </button>
-                  )}
                   <button
                     onClick={e => {
                       e.stopPropagation()
@@ -1358,9 +1349,17 @@ function SidebarTree({
 
               {isExpanded && (
                 <div className="ml-5 border-l border-gray-100">
+                  {isHttp && (
+                    <button
+                      onClick={e => { e.stopPropagation(); onAddHttp(net.path) }}
+                      className="w-full flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-medium text-indigo-500 hover:text-indigo-700 hover:bg-indigo-50 transition-colors"
+                    >
+                      <Plus size={10} /> Add Service
+                    </button>
+                  )}
                   {netDevices.length === 0 ? (
                     <p className="px-3 py-1.5 text-[10px] text-gray-400 italic">
-                      {net.protocol === 'bacnet-ip' ? 'No devices — see Discover in Settings' : 'No devices'}
+                      {net.protocol === 'bacnet-ip' ? 'No devices — see Discover in Settings' : 'No services yet'}
                     </p>
                   ) : netDevices.map(dev => {
                     const isDevSelected = selection?.kind === 'device' && selection.path === dev.path

@@ -11,6 +11,10 @@ import (
 	"time"
 )
 
+// devicePoller manages poll state for one device. Scan-group dispatch is handled
+// by the network's pollScheduler (see scheduler.go); this struct owns only the
+// backoff state, the driver reference, and COV point categorisation.
+
 // backoffBase is the initial delay before retrying a device after a failed
 // poll; each consecutive failure doubles the delay up to backoffMax.
 const (
@@ -52,48 +56,6 @@ func newDevicePoller(driver protocol.Driver, devicePath string, points []*model.
 		}
 	}
 	return p
-}
-
-// run starts all polling goroutines and COV subscriptions, then blocks until ctx is done.
-func (p *devicePoller) run(ctx context.Context) {
-	var wg sync.WaitGroup
-
-	for rate, points := range p.scanGroups {
-		wg.Add(1)
-		go func(rate time.Duration, pts []*model.Point) {
-			defer wg.Done()
-			p.pollGroup(ctx, rate, pts)
-		}(rate, points)
-	}
-
-	for _, pt := range p.covPoints {
-		ch := make(chan model.Value, 16)
-		if err := p.driver.Subscribe(ctx, pt, ch); err == nil {
-			wg.Add(1)
-			go func(point *model.Point) {
-				defer wg.Done()
-				p.forwardCOV(ctx, point, ch)
-			}(pt)
-		}
-	}
-
-	wg.Wait()
-}
-
-func (p *devicePoller) pollGroup(ctx context.Context, rate time.Duration, points []*model.Point) {
-	safeguard.Try("engine.pollGroup.tick", func() { p.pollAndPublish(ctx, points) })
-
-	ticker := time.NewTicker(rate)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			safeguard.Try("engine.pollGroup.tick", func() { p.pollAndPublish(ctx, points) })
-		case <-ctx.Done():
-			return
-		}
-	}
 }
 
 // pollTimeout caps how long a single poll round may block waiting for

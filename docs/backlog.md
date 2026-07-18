@@ -86,6 +86,81 @@ services, not an in-memory soft-point container. Full refactor needed:
 - [ ] Devices represent individual APIs/services; points are polled fields
 - [ ] Consider a top-level "Services" section long-term (MQTT, OPC-UA, etc.)
 
+## Future Scaling
+Phase A of the scaling plan is implemented (worker pool, flat registry, bulk history INSERT,
+bus copy-before-send). The remaining items below are tracked here with rationale so the
+work can be picked up without re-deriving the design.
+
+### A.5 — Raise BACnet network concurrency ceiling
+- [ ] Increase `maxConcurrentRequestsPerNetwork` in `internal/protocol/bacnet/client.go`
+      from 200 to 500 — the 256 invoke-ID space only limits per-connection concurrency;
+      the semaphore is a policy choice. With RPM batching, 500 in-flight requests covers
+      tens of thousands of points per round.
+- [ ] Expose `max_concurrent` as a per-device prop so high-capacity controllers (JCI FX,
+      Distech EC-BOS) can use more concurrency while lightweight VAVs stay at 1.
+- **Why deferred:** A.1–A.4 unblock the goroutine and lock contention ceilings; A.5
+  is additive throughput that matters once those bottlenecks are gone and real site load
+  testing can validate the new ceiling safely.
+
+### B.1 — Multi-network auto-port
+- [ ] Add `"auto_port"` network prop that assigns a UDP bind port from a pool starting at
+      47808 + offset (in `internal/protocol/bacnet/driver.go` `Connect`). Large sites
+      partition controllers across one BACnet/IP network per subnet; each network is
+      already a separate `Driver` with its own UDP socket — this just removes the manual
+      port-assignment friction.
+- **Why deferred:** Requires site-level testing to validate port assignment strategy;
+  no architectural change needed, purely a config ergonomics improvement.
+
+### B.2 — History ring buffer + decimation
+- [ ] Replace the unbounded `buf []historyRow` in `internal/store/store.go` with a
+      ring buffer of fixed capacity (e.g. 1 M rows) — drop oldest on overflow and expose
+      a `DroppedHistoryRows uint64` counter at `GET /api/v1/diagnostics/status` so
+      operators can see if they need to increase the flush rate or reduce poll rates.
+- [ ] Add a `history_sample_divisor` network prop: write 1 of every N samples
+      (decimation). Niagara does this automatically on large stations. Relevant above
+      ~50 K points at sub-minute poll rates.
+- **Why deferred:** OOM risk only materialises at 50 K+ points with a slow storage
+  backend; the bulk-INSERT improvement in A.3 pushes that ceiling out significantly.
+  Design the ring buffer after measuring real throughput with A.3 in production.
+
+### B.3 — Per-network history DB shards
+- [ ] Separate `history.db` into one file per network shard under `data/` so WAL
+      writers run in parallel: `history_net1.db`, `history_net2.db`, etc.
+      `QueryHistory` fans out and merges. Config stays in the single `config.db`.
+- **Why deferred:** SQLite WAL saturates at ~200 K rows/sec on one file. With A.3's
+  bulk INSERT, a single file is sufficient up to ~100 K points at 5 s poll rates;
+  sharding is only needed at Niagara-scale (500 K+ points) and adds query complexity.
+
+### B.4 — ScanGroup concept (network-level poll batching)
+- [ ] Promote `ScanGroup` to a first-class engine concept: all points on a network in
+      the same scan group are batched into one RPM sweep before the scheduler fires
+      individual device jobs. This mirrors Niagara's "polling groups" and reduces total
+      BACnet round-trips proportionally.
+- **Why deferred:** Requires changes to the engine/driver interface contract and the
+  BACnet RPM chunking logic. High-value for 500+ device networks but adds complexity
+  to the scheduler's dispatch logic that is better tackled after B.1 validates the
+  multi-network architecture under real load.
+
+### C.1 — Multi-process with aggregator API
+- [ ] Run N supervisor processes, each owning a partition of networks. All processes
+      read from the same `config.db`; each has its own in-memory registry and history
+      shard. A thin aggregator API process unifies the `/api/v1` surface. Mirrors
+      Niagara's Supervisor-over-JACE model but all communication is the existing
+      REST/WS API with no proprietary protocol.
+- **Why deferred:** Only needed above ~500 K points on a single host. The single-binary
+  scaling path (Phases A + B) should reach that ceiling first. Multi-process adds
+  operational complexity (process supervision, aggregator failover) that must be
+  justified by actual scale requirements.
+
+### C.2 — Pluggable HistorySink interface
+- [ ] Define `type HistorySink interface { RecordBatch(rows []HistoryRow) error }` in
+      `internal/store/`. Default: SQLite (current). Optional: flat-file NDJSON,
+      InfluxDB line protocol, TimescaleDB. Lets large sites offload time-series writes
+      to a purpose-built store without changing the engine layer.
+- **Why deferred:** SQLite with WAL and bulk INSERT is sufficient for ~500 K points/day
+  of history at decimated rates. The interface boundary is valuable but premature until
+  a concrete external sink is needed by a real deployment.
+
 ## Platform
 - [ ] Alarms system — threshold detection, acknowledgement, history
 - [ ] Schedules — weekly schedule with exception days

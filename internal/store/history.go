@@ -30,7 +30,7 @@ func (s *Store) RecordValue(pointPath string, v model.Value) {
 	}
 	s.mu.Lock()
 	s.buf = append(s.buf, row)
-	shouldFlush := len(s.buf) >= 500
+	shouldFlush := len(s.buf) >= maxHistoryBatchSize
 	s.mu.Unlock()
 
 	if shouldFlush {
