@@ -8,12 +8,18 @@ happens when, say, a point is written.
 
 ## HTTP server (`server.go`)
 
-`NewServer(eng, bus, store, diagBuf, addr)` builds one `chi.Router`, wires
-every route, and wraps it in a `*http.Server` (15s read/write timeouts, 60s
-idle). Middleware: `middleware.Recoverer` (chi's panic recovery, last line of
-defense beneath `safeguard.Try`), `middleware.RealIP`, and a permissive
-`corsHeaders` (`Access-Control-Allow-Origin: *`) — fine for local development,
-flagged in the code as needing restriction before any production exposure.
+`NewServer(Deps)` builds one `chi.Router`, wires every route, and wraps it in a
+`*http.Server` (15s read/write timeouts, 60s idle). `Deps` is a struct rather
+than a parameter list because the list had outgrown the point where the call
+site was readable; see `internal/api/server.go` for the fields. Two of them are
+nilable and change the shape of the router: `SPA` (nil in dev, where Vite
+serves the frontend) and `LocalUsers` (nil disables local sign-in and unmounts
+the `/users` routes entirely).
+
+Middleware: `middleware.Recoverer` (chi's panic recovery, last line of defense
+beneath `safeguard.Try`), `middleware.RealIP`, `corsHeaders` (allow-list driven
+by the `ALLOWED_ORIGINS` env var; no header at all in production, where the SPA
+is same-origin), and `maxBodySize` at 1 MiB.
 
 `Start(ctx)` launches the WebSocket hub's `Run` loop in a goroutine, then
 `ListenAndServe`s; a separate goroutine watches `ctx.Done()` and calls
@@ -27,8 +33,16 @@ All REST routes are mounted under `/api/v1`. Exact-path routes are registered
 `/devices/objects` to its own handler rather than falling into the
 `/devices/*` (get-by-path) handler.
 
+Routes are grouped by the privilege they need. Everything except the public
+group sits under `Verifier.Middleware()`; the operate and configure groups add
+`auth.RequireRole(auth.RoleTechnician)` and `auth.RequireRole(auth.RoleOwner)`
+respectively.
+
 | Group | Routes |
 |---|---|
+| Public (no auth) | `GET /health`, `GET /license`, `POST /auth/login`, `POST /auth/logout` |
+| Session | `GET /auth/me`, `POST /auth/password` (local sessions only) |
+| Local accounts (owner) | `GET/POST /users`, `GET /users/events`, `PATCH/DELETE /users/{id}`, `POST /users/{id}/password` |
 | Health/project | `GET /health`, `GET/PUT /project`, `POST /project/reset` |
 | Settings | `GET/PUT /settings/auto-restart` |
 | Diagnostics | `GET /diagnostics/logs`, `GET /diagnostics/status` |
@@ -45,6 +59,32 @@ full path from the chi wildcard via `pathParam(r)` — every entity is
 addressed by its full hierarchical path string (e.g.
 `/net/<id>/<device-id>/<point-id>`), not a bare ID, because that path *is*
 the entity's identity throughout the registry, bus, and store.
+
+### Authentication
+
+Two authorities may sign a session for a supervisor: the Stratum cloud, and —
+when local accounts are enabled — the supervisor itself. `auth.Verifier` holds
+one `Authority` per issuer and resolves the token's `iss` claim to a key
+**inside** the JWT key function, so a token cannot claim an issuer it was not
+signed by. Each authority brings its own `Revocations` implementation: the
+cached cloud member list for cloud sessions, the local user table for local
+ones.
+
+`UserClaims.Source` is stamped after verification from the authority that
+verified the token, never decoded from the token itself. Handlers read it via
+`claims.IsLocal()`.
+
+`POST /auth/login` routes on the email: a local account owns the answer for its
+own address, everything else proxies to the cloud. A failed local password does
+**not** fall through to the cloud.
+
+`/ws` is the one route that accepts a token outside the `Authorization` header
+(browsers cannot set headers on a WebSocket upgrade). `makeAuthenticatedWS`
+promotes `?token=` into the header and runs the same middleware — the query
+parameter is not accepted anywhere else, which `TestQueryParamTokenIsNotAccepted`
+pins.
+
+Full design: `docs/specs/stratum-auth-spec.md`.
 
 ### Response shapes
 
@@ -202,8 +242,21 @@ hooks mirror this shape exactly; if you change one, change the other.
 
 ## Testing
 
-No HTTP-layer automated tests exist yet. Manual verification (as done for
-the BACnet scale work) is via `curl`/`Invoke-RestMethod` against a scratch
+Automated coverage is deliberately narrow and concentrated on the parts where a
+mistake is a security hole rather than a bug:
+
+- `internal/api/server_test.go` builds the real router through `NewServer`, so
+  it exercises the actual route wiring rather than a stand-in. It pins that the
+  activation routes close once licensed, that public routes are unaffected by
+  that gate, and that protected routes reject an unauthenticated request.
+- `internal/api/auth/middleware_test.go` covers signature, scope, instance pin,
+  role ranking, revocation by token version, that a token in the query string is
+  refused outside `/ws`, and that the issuer claim binds to the key that signed
+  it (all four cloud/local key-and-issuer combinations).
+- `internal/localuser` covers hashing, the password policy, lockout, revocation
+  on password change, the break-glass protections, and the cloud policy.
+
+Everything else is still manual: `curl`/`Invoke-RestMethod` against a scratch
 `cmd/supervisor` instance — see the "Testing" section of
 [docs/bacnet.md](bacnet.md) for the process-hygiene practice used when doing
 this alongside another running dev instance.

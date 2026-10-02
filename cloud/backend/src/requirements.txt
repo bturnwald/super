@@ -1,0 +1,5 @@
+aws-lambda-powertools>=2.40.0,<3
+PyJWT[crypto]>=2.8.0
+bcrypt>=4.1.0
+cryptography>=42.0.0
+resend>=2.0.0

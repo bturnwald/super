@@ -18,6 +18,11 @@ import (
 // trimmed. The trim runs hourly inside flushLoop.
 const defaultHistoryRetention = 90 * 24 * time.Hour
 
+// authEventRetention is how long sign-in audit rows are kept. Longer than
+// history because they are tiny and are the only local record of who was in the
+// station — the cloud copy can be lost if an instance is transferred away.
+const authEventRetention = 365 * 24 * time.Hour
+
 const (
 	configPragmas = `
 PRAGMA journal_mode=WAL;
@@ -92,6 +97,39 @@ CREATE TABLE IF NOT EXISTS meta (
     value TEXT NOT NULL DEFAULT ''
 );
 
+-- Local accounts live on this supervisor and are authenticated here, with no
+-- cloud round trip. Emails are lowercased by the caller before they reach this
+-- table, so a plain UNIQUE index is a case-insensitive one in practice.
+CREATE TABLE IF NOT EXISTS local_users (
+    id            TEXT PRIMARY KEY,
+    email         TEXT NOT NULL UNIQUE,
+    name          TEXT NOT NULL DEFAULT '',
+    role          TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    token_version INTEGER NOT NULL DEFAULT 0,
+    disabled      INTEGER NOT NULL DEFAULT 0,
+    break_glass   INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL DEFAULT 0,
+    last_login_at INTEGER NOT NULL DEFAULT 0
+);
+
+-- Every local sign-in, and every change to a local account, lands here. The
+-- point is that a local account is never a quiet backdoor: these rows are
+-- shipped to the cloud console on the next heartbeat (see reported).
+CREATE TABLE IF NOT EXISTS auth_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          INTEGER NOT NULL,
+    kind        TEXT NOT NULL,
+    source      TEXT NOT NULL DEFAULT 'local',
+    user_id     TEXT NOT NULL DEFAULT '',
+    email       TEXT NOT NULL DEFAULT '',
+    remote_addr TEXT NOT NULL DEFAULT '',
+    detail      TEXT NOT NULL DEFAULT '',
+    reported    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_events_unreported ON auth_events(reported, id);
+
 CREATE INDEX IF NOT EXISTS idx_devices_network ON devices(network_path);
 CREATE INDEX IF NOT EXISTS idx_points_device   ON points(device_path);
 CREATE INDEX IF NOT EXISTS idx_point_values_path ON point_values(path);
@@ -115,6 +153,7 @@ type Store struct {
 	history *sql.DB
 
 	historyRetention time.Duration // how long to keep history rows; default 90 days
+	schemaVersion    int           // migrations applied to the config db
 
 	mu      sync.Mutex
 	buf     []historyRow
@@ -159,16 +198,13 @@ func Open(dataDir string) (*Store, error) {
 		return nil, fmt.Errorf("store: open config db: %w", err)
 	}
 
-	// Add id column to existing tables (no-op if already present).
-	for _, tbl := range []string{"networks", "devices", "points"} {
-		_, _ = cfgDB.Exec(`ALTER TABLE ` + tbl + ` ADD COLUMN id TEXT NOT NULL DEFAULT ''`)
+	// Bring the config schema up to date before anything reads from it. A
+	// failure here is fatal on purpose — see migrate's doc comment.
+	schemaVersion, err := migrate(context.Background(), cfgDB)
+	if err != nil {
+		_ = cfgDB.Close()
+		return nil, err
 	}
-	// Add folder_id to sheets (no-op if already present — fresh DBs already
-	// have it via the CREATE TABLE above).
-	_, _ = cfgDB.Exec(`ALTER TABLE sheets ADD COLUMN folder_id TEXT NOT NULL DEFAULT ''`)
-	// Add enabled to points, defaulting existing points to enabled (1) so
-	// upgrading never silently pauses polling that was already running.
-	_, _ = cfgDB.Exec(`ALTER TABLE points ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1`)
 
 	histDB, err := openDB(filepath.Join(dataDir, "history.db"), historyPragmas+historySchema)
 	if err != nil {
@@ -180,6 +216,7 @@ func Open(dataDir string) (*Store, error) {
 		config:           cfgDB,
 		history:          histDB,
 		historyRetention: defaultHistoryRetention,
+		schemaVersion:    schemaVersion,
 		flushCh:          make(chan struct{}, 1),
 		done:             make(chan struct{}),
 		pendingValues:    make(map[string]*valueOp),
@@ -188,6 +225,15 @@ func Open(dataDir string) (*Store, error) {
 	go s.flushLoop()
 	return s, nil
 }
+
+// SchemaVersion is the number of migrations applied to this database. Reported
+// at GET /api/v1/diagnostics/status so a support conversation can start from
+// what a supervisor actually has rather than what it should have.
+func (s *Store) SchemaVersion() int { return s.schemaVersion }
+
+// CurrentSchemaVersion is the version a fully migrated database sits at for
+// this build.
+func CurrentSchemaVersion() int { return len(migrations) }
 
 // Close flushes any buffered history rows and pending config writes, then
 // closes both databases.
@@ -234,6 +280,9 @@ func (s *Store) flushLoop() {
 			cutoff := time.Now().Add(-s.historyRetention)
 			if err := s.TrimHistory("", cutoff); err != nil {
 				log.Printf("store: trim history: %v", err)
+			}
+			if err := s.TrimAuthEvents(time.Now().Add(-authEventRetention)); err != nil {
+				log.Printf("store: trim auth events: %v", err)
 			}
 		case <-s.done:
 			return

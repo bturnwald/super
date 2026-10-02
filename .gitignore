@@ -16,9 +16,21 @@ go.work.sum
 # ---- Node / Web ----
 web/node_modules/
 web/dist/
+
+# ---- Build artifacts ----
+# Staging dir for the embedded SPA. Populated by `build.ps1 -Release` and only
+# compiled in under the `release` build tag, so a plain `go build`/`go test`
+# works on a fresh clone with this directory absent.
+cmd/supervisor/dist/
+# Release packages produced by `build.ps1 -Package`.
+release/
 web/.env
 web/.env.local
 web/.env.*.local
+
+# ---- License / Secrets ----
+dev-private.pem
+/private/
 
 # ---- Data / Runtime ----
 data/
@@ -34,3 +46,6 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# ---- Info ----
+info.txt

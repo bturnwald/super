@@ -1,0 +1,20 @@
+{
+  "app": "python app.py",
+  "output": "C:\\Users\\bradt\\AppData\\Local\\Temp\\stratum-cdk-out",
+  "watch": {
+    "include": ["**"],
+    "exclude": [
+      "README.md",
+      "cdk*.json",
+      "**/__pycache__/**",
+      "**/*.egg-info/**",
+      ".venv/**",
+      "tests/**"
+    ]
+  },
+  "context": {
+    "@aws-cdk/aws-apigateway:usagePlanKeyOrderInsensitiveId": true,
+    "@aws-cdk/core:stackRelativeExports": true,
+    "@aws-cdk/aws-rds:lowercaseDbIdentifier": true
+  }
+}

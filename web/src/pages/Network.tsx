@@ -10,6 +10,7 @@ import {
   useAddDevice, useRemoveDevice, useAddPoint, useUpdatePoint, useRemovePoint, useWritePoint,
   usePollPointNow,
   usePoints,
+  useLicense,
   objectTypeName, inferPointMeta,
   type DiscoveredDevice, type DiscoveredObject, type PointSummary,
   type AddDevicePayload, type AddPointPayload,
@@ -1225,6 +1226,7 @@ interface SidebarTreeProps {
   onSelectDevice: (path: string) => void
   onAddNetwork: () => void
   onAddHttp: (networkPath: string) => void
+  licensed: boolean
 }
 
 function SidebarTree({
@@ -1233,6 +1235,7 @@ function SidebarTree({
   onSelectDevice,
   onAddNetwork,
   onAddHttp,
+  licensed,
 }: SidebarTreeProps) {
   const { data: networks, isLoading: netLoading, error: netError } = useNetworks()
   const { data: allDevices } = useDevices()
@@ -1272,9 +1275,10 @@ function SidebarTree({
       <div className="flex items-center justify-between px-4 py-3 border-b border-gray-100">
         <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider">Networks</span>
         <button
-          onClick={onAddNetwork}
-          className="p-1 text-blue-600 hover:text-blue-800 hover:bg-blue-50 rounded transition-colors"
-          title="Add network"
+          onClick={licensed ? onAddNetwork : undefined}
+          disabled={!licensed}
+          className={`p-1 rounded transition-colors ${licensed ? 'text-blue-600 hover:text-blue-800 hover:bg-blue-50' : 'text-gray-300 cursor-not-allowed'}`}
+          title={licensed ? 'Add network' : 'Activate runtime in Settings before adding networks'}
         >
           <Plus size={12} />
         </button>
@@ -1963,6 +1967,8 @@ export default function NetworkPage() {
   const [paletteOpen, setPaletteOpen] = useState(false)
   const { data: networks } = useNetworks()
   const { data: allDevices } = useDevices()
+  const { data: lic } = useLicense()
+  const licensed = lic?.licensed ?? true
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
@@ -2022,6 +2028,7 @@ export default function NetworkPage() {
         onSelectDevice={handleSelectDevice}
         onAddNetwork={() => setModal({ kind: 'addNetwork' })}
         onAddHttp={networkPath => setModal({ kind: 'addHttpDevice', networkPath })}
+        licensed={licensed}
       />
 
       {selectedDevice ? (

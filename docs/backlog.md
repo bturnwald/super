@@ -164,9 +164,207 @@ work can be picked up without re-deriving the design.
 ## Platform
 - [ ] Alarms system — threshold detection, acknowledgement, history
 - [ ] Schedules — weekly schedule with exception days
-- [ ] Authentication — basic user/password for the web UI
+- [x] Authentication — cloud accounts plus local accounts held on the
+      supervisor. See `docs/specs/stratum-auth-spec.md`.
 - [ ] Project persistence improvements — currently in-memory only on restart unless saved to file
-- [ ] Embed frontend in supervisor binary for production packaging — `go:embed` `web/dist`, serve as catch-all SPA route in `internal/api/server.go`, so the Windows service (`kardianos/service`, already wired in `cmd/supervisor/main.go`) is a single `.exe` with no separate Node process to keep alive. Requires `npm run build` before `go build` in the release pipeline.
+- [x] Embed frontend in supervisor binary for production packaging — split on the
+      `release` build tag (`cmd/supervisor/embed_dev.go` / `embed_release.go`).
+      `build.ps1 -Release` builds `web/`, stages it into `cmd/supervisor/dist`,
+      validates it is not a placeholder, and compiles with `-tags release`. A
+      release build without a staged frontend fails to compile.
+- [x] Schema migration runner — `internal/store/migrate.go`. `schema_version` in
+      `meta`, ordered idempotent migrations in a transaction at `Open`, refuses a
+      database from a newer build. The old best-effort `ALTER TABLE` calls are
+      folded into migration 1.
+- [x] Install path for testers — `scripts/install.ps1` / `uninstall.ps1`,
+      `docs/install.md` runbook, `build.ps1 -Release -Package` produces a zip
+      containing binary + installer + runbook + `version.json`.
+- [x] Version reporting — `license.PlatformVersion()` surfaced at
+      `GET /api/v1/health` and `/diagnostics/status`, shown in the sidebar. It
+      previously read `v0.1.0` hardcoded in `Layout.tsx` while the build injected
+      something else, so every tester bug report named the wrong build.
+
+## Offline Login — Done
+
+Resolved by the local account tier. `POST /api/v1/auth/login` now checks the
+local user table first and only proxies to the cloud for addresses it does not
+own, so a WAN outage no longer locks everyone out of a building controller.
+Full design in `docs/specs/stratum-auth-spec.md`.
+
+- [x] **Local accounts** (`internal/localuser`) — argon2id, per-instance RS256
+      signing key, `viewer`/`technician`/`owner`, revocation by token version.
+- [x] **Break-glass account** collected during activation. Always owner, cannot
+      be deleted/disabled/demoted, exempt from the cloud's local-accounts
+      policy, every use logged as `break_glass_login` and reported to the
+      console.
+- [x] **Fleet visibility** — roster and sign-in audit trail shipped on each
+      heartbeat, so local accounts are governable rather than the quiet rot they
+      are on Niagara. Owners can switch local accounts off per instance from the
+      console.
+- [x] **Degraded state surfaced** — `internal/cloudlink` feeds `/api/v1/health`;
+      the login page, the app shell, and the sidebar all say when the cloud is
+      unreachable or the session is local.
+- Rejected: caching a hash of the last successful cloud login. It only helps
+  someone who has already signed in at that site, does nothing for a new
+  operator, and adds a second credential lifecycle for less coverage than a real
+  local account.
+
+### Remaining auth work
+- [ ] **Offline licensing.** Activation still requires the cloud exactly once,
+      which remains a blocker for genuinely air-gapped sites. Needs a license
+      file downloadable from the console and droppable on the box, plus a wizard
+      path that accepts it instead of an OTP. This is the last hard cloud
+      dependency in the product.
+- [x] **Cloud console UI for local accounts.** `InstanceDetail` has a read-only
+      roster (with `reported_at`, so nobody mistakes a mirror for live state),
+      the sign-in audit trail, and the local-accounts policy — state visible to
+      everyone with access, the switch offered only to owners. The `Instances`
+      list has a Local accounts column that distinguishes never-reported, none,
+      blocked, and accounts-without-a-break-glass, which is what makes it a
+      fleet view rather than forty page visits.
+- [ ] **Stale local account nagging.** Now that `last_login_at` is reported,
+      the console can flag accounts unused for 90+ days and break-glass accounts
+      whose password has never been rotated. This is the part that actually
+      fights the rot; the roster alone only makes it visible. The list column
+      already surfaces the missing-break-glass case; staleness is the next one.
+- [ ] **Service accounts / API keys.** Long-lived non-interactive credentials
+      for third-party dashboards and scripts, so integrations stop borrowing a
+      human's password. Should reuse the local signing key with a distinct scope
+      rather than `scope: "runtime"`.
+- [ ] **`internal/api/activate.NewServer` is dead code.** Nothing calls it; the
+      main API server mounts the activation routes instead. It has already
+      drifted (no local-owner step). Delete it, or wire it up and keep it in
+      sync.
+- [ ] **SAML / OIDC federation** — belongs in the *cloud* tier so an integrator
+      can federate their own org's SSO. Never in the runtime, which must stay
+      able to authenticate with nothing but itself. Enterprise customers will
+      ask; every BAS competitor has AD integration.
+
+## TLS — Cloud-Issued Certificates
+
+Phase 1 is **done**: `internal/tlscert` generates a self-signed certificate on
+first boot, persists it to the config dir, and both HTTP servers serve HTTPS by
+default (`-tls=false` opts out). That encrypts the wire but does not prove
+identity, so every browser shows an interstitial on first connect.
+
+The remaining work removes that warning. Niagara stops at the self-signed
+default and hands the operator a CSR to sign with their own enterprise CA — in
+practice most sites never do it and everyone clicks through the warning. We have
+a cloud every supervisor already heartbeats to, so we can do better.
+
+- [ ] **DNS-01 issuance from the cloud.** Give each instance a public DNS name
+      (`{instance-id}.rt.stratum.ecologik.io`) whose A record points at its
+      *private* LAN IP — legal, and how Plex and UniFi solve the same problem.
+      The cloud performs the DNS-01 challenge (the supervisor can't do HTTP-01
+      from behind NAT) and returns a real CA-signed certificate.
+- [ ] **Delivery and renewal over the existing heartbeat.** `HeartbeatLoop`
+      already runs every 60s with a license-scoped token — extend that response
+      to carry a renewed certificate. Validate before writing, the way the
+      license refresh was designed to (see `storeRefreshedLicense` in git
+      history), so a bad certificate can't take the API offline.
+- [ ] **Register the LAN IP and track changes.** Certificate and DNS record both
+      key off the current address; `tlscert.uncoveredAddrs` already detects a
+      DHCP move and could trigger re-issuance.
+- [ ] **Keep self-signed as the offline fallback.** Air-gapped sites and any
+      supervisor that can't reach the cloud must keep serving TLS, so the
+      generated certificate stays as the default path, not a temporary one.
+- [ ] **HSTS — only after this lands.** HSTS plus a self-signed certificate
+      produces a non-overridable interstitial in Chrome and would lock operators
+      out of their own supervisor. Do not add the header until the chain is real.
+- [ ] **Certificate visibility in Settings.** Show the active certificate, its
+      SHA-256 fingerprint (`tlscert.Fingerprint`), SANs, and expiry, with a
+      download link so an IT admin can push the self-signed cert to engineering
+      laptops by GPO at sites that stay offline.
+
+## Pending Cloud Deploy — Local Accounts
+
+The runtime already reports its local-account roster and sign-in audit trail on
+every heartbeat, and reads `local_accounts_enabled` off the access sync. Both
+degrade safely against the currently deployed backend (unknown request fields
+are ignored; an absent policy field leaves the setting alone), so the runtime
+can ship first. Deploy `cloud/backend` to actually store any of it:
+
+- `cloud/backend/src/shared/db.py` — `replace_local_accounts`, `put_auth_events`,
+  `list_auth_events`, `set_local_accounts_enabled`, `local_accounts_enabled`
+- `cloud/backend/src/handlers/instances.py` — heartbeat now stores the roster and
+  audit events; `/access` returns `local_accounts_enabled`; three new console
+  endpoints
+
+The console UI is already built against these, so until the deploy lands the
+Local accounts sections show their not-reported-yet states rather than failing.
+
+No CDK change is needed — the audit rows reuse the existing `expires_ttl` TTL
+attribute already configured on the table.
+
+## Cloud Console — Instance Telemetry — Done
+
+- [x] Heartbeat — `license.HeartbeatLoop`, every 60 s while licensed, carrying
+      platform version plus the local-account roster and sign-in audit trail.
+- [x] Platform version tracking — option 1 as recommended. `build.ps1` injects
+      `license.platformVersion`; the heartbeat reports the *running* binary, not
+      the value frozen into the license at provisioning time.
+- [x] Version at `GET /api/v1/health`.
+
+Not done: the heartbeat payload has no `uptime_seconds`. It is available locally
+at `/diagnostics/status`; add it to the beat if the console ever wants to show
+"up for N days" rather than just last-seen.
+
+## Release Distribution
+
+- [x] **Publish pipeline.** `build.ps1 -Release -Publish` uploads a versioned
+      package to a private S3 bucket (`StratumReleases` stack) under immutable
+      `releases/<version>/` keys, with SHA-256 alongside and a per-channel
+      `manifests/<channel>.json` pointer. Republishing a version is refused
+      without `-Force`. See `docs/releasing.md`.
+- [x] **`supervisor.exe -version`** prints version, schema version, cloud URL,
+      Go version and platform as JSON. It is the single source of truth for the
+      release manifest and the first thing to ask a tester for.
+- [ ] **`GET /downloads/installer/latest`** (licensing spec). The API Lambda
+      already has bucket read access and `RELEASES_BUCKET` in its environment,
+      so this is a handler: read `manifests/<channel>.json`, check the caller's
+      subscription, return a presigned URL. Until it exists, distribution is
+      `aws s3 presign` by hand.
+- [ ] **Console Downloads page.** Nothing in `cloud/frontend` surfaces builds.
+      Needs the endpoint above first.
+- [ ] **Signing.** The zip is unsigned and the exe is unsigned, so Windows
+      SmartScreen will warn every tester on first run. A code-signing
+      certificate is the fix; the manifest's `sha256` is only a transport-
+      integrity check, not proof of origin.
+- [ ] **CI.** Everything runs from a developer machine today. Moving to GitHub
+      Actions needs an OIDC role scoped to the releases bucket (never long-lived
+      keys) and the version taken from a git tag. Worth it once building on a
+      laptop is the bottleneck — see the end of `docs/releasing.md`.
+
+## Before Testers — Remaining
+
+Ship-blockers cleared: release build, migration runner, install path, version
+reporting. What is left before handing binaries to people:
+
+- [ ] **Deploy `cloud/backend`.** Local-account roster, audit and policy
+      endpoints plus the console UI are written but not live. See "Pending Cloud
+      Deploy" above.
+- [ ] **Persistent log file.** `log.SetOutput(io.MultiWriter(os.Stderr, diagBuf))`
+      in `cmd/supervisor/main.go` — under the SCM stderr is discarded and
+      `diagBuf` is in memory, so a service restart destroys the only copy of the
+      evidence. `/diagnostics/logs` shows the current process only. Needs a
+      rotating file in the data dir. **This is the difference between "send me
+      the log" and "please reproduce it."**
+- [ ] **Backup command.** `docs/install.md` documents the stop/copy/start dance,
+      which is enough for a pilot, but a `-backup <dir>` flag that snapshots both
+      databases safely (SQLite online backup API, no service stop) would remove
+      the biggest footgun before upgrades.
+- [ ] **`defaultDataDir()` is a trap on Windows service installs.** It resolves
+      via `os.UserConfigDir()` → `%APPDATA%`, which for LocalSystem is inside
+      `C:\Windows\System32\config\systemprofile`. `scripts/install.ps1` passes
+      `-data` explicitly so the shipped path is correct, but anyone installing by
+      hand gets databases somewhere they will never find or back up. Consider
+      defaulting to `%ProgramData%\ecoLogik\Stratum\data` on Windows — note
+      that changing it would orphan existing dev databases under `%APPDATA%`, so
+      it needs a migration or at least a loud startup warning.
+- [ ] **Local break-glass recovery.** No way back in if the break-glass password
+      is lost while the cloud is also unreachable. A `-reset-local-owner` flag
+      would close it and gives away nothing — anyone who can run it already has
+      filesystem access to the box.
 
 ## Versioning & Auto-Update
 Goal: avoid the Niagara experience — manual, technician-driven, all-or-nothing
@@ -195,7 +393,11 @@ Design direction settled (not yet implemented):
   JSON file under our control — no vendor SaaS needed) with current version
   + download URL + checksum/signature; download to a staging path, verify,
   atomic swap, restart via the same SCM plumbing `sysrestart` already
-  drives.
+  drives. **The manifest now exists** — `manifests/<channel>.json` in the
+  releases bucket, written by `build.ps1 -Publish`, carrying version, key,
+  `sha256`, and `schema_version`. The channel field is the staged-rollout seam.
+  `schema_version` is there so an updater can tell that an upgrade crosses a
+  schema change and snapshot the databases first.
 - **Automatic rollback — the biggest gap vs. Niagara**: keep the previous
   binary on disk, snapshot the SQLite files immediately before swapping,
   and health-check after restart (API responds, engine started, no

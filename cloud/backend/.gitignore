@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+cdk.out/
+.cdk.staging/
+dist/
+.layer_build/
+layer.zip

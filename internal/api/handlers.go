@@ -1,19 +1,29 @@
 package api
 
 import (
+	"bas-supervisor/internal/api/auth"
+	"bas-supervisor/internal/cloudlink"
 	"bas-supervisor/internal/dataflow"
 	"bas-supervisor/internal/diag"
 	"bas-supervisor/internal/engine"
+	"bas-supervisor/internal/license"
+	"bas-supervisor/internal/localuser"
 	"bas-supervisor/internal/model"
 	"bas-supervisor/internal/safeguard"
 	"bas-supervisor/internal/store"
 	"bas-supervisor/internal/sysrestart"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -90,9 +100,94 @@ type projectResponse struct {
 
 // ---- Health ----
 
-func makeHealth() http.HandlerFunc {
+type healthResponse struct {
+	Status string `json:"status"`
+	Mode   string `json:"mode"`
+	// Version of the running binary, injected at build time. Reported here so
+	// the local UI and a tester's bug report name the same build the cloud
+	// console sees on the heartbeat.
+	Version string `json:"version"`
+	// Cloud lets the UI tell an operator they are on the degraded offline path
+	// rather than leaving them to discover it when a cloud sign-in fails.
+	Cloud cloudlink.Snapshot `json:"cloud"`
+	// LocalLogin reports whether this supervisor can authenticate anyone
+	// without the cloud. False means a WAN outage locks everybody out, which
+	// the login page says out loud.
+	LocalLogin bool `json:"local_login_available"`
+}
+
+func makeHealth(licState *license.LiveState, link *cloudlink.Status, svc *localuser.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		mode := "licensed"
+		if !licState.Licensed() {
+			mode = "provisioning"
+		}
+
+		// Deliberately a bare yes/no, never the roster: /health is unauthenticated.
+		localLogin := false
+		if svc != nil {
+			if users, err := svc.List(); err == nil {
+				for _, u := range users {
+					if !u.Disabled && (u.BreakGlass || svc.PolicyEnabled()) {
+						localLogin = true
+						break
+					}
+				}
+			}
+		}
+
+		writeJSON(w, http.StatusOK, healthResponse{
+			Status:     "ok",
+			Mode:       mode,
+			Version:    license.PlatformVersion(),
+			Cloud:      link.Get(),
+			LocalLogin: localLogin,
+		})
+	}
+}
+
+type licenseResponse struct {
+	Licensed     bool   `json:"licensed"`
+	InstanceID   string `json:"instance_id,omitempty"`
+	IntegratorID string `json:"integrator_id,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+func makeLicense(licState *license.LiveState) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		result := licState.Get()
+		if result.State == license.StateLicensed && result.Claims != nil {
+			writeJSON(w, http.StatusOK, licenseResponse{
+				Licensed:     true,
+				InstanceID:   result.Claims.InstanceID,
+				IntegratorID: result.Claims.IntegratorID,
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, licenseResponse{
+			Licensed: false,
+			Reason:   result.Reason,
+		})
+	}
+}
+
+// makeSPAHandler serves the React SPA from spaFS, falling back to index.html
+// for paths not found in the filesystem (React Router support).
+func makeSPAHandler(spaFS fs.FS) http.HandlerFunc {
+	fileServer := http.FileServer(http.FS(spaFS))
+	return func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/")
+		if path == "" {
+			path = "index.html"
+		}
+		if _, err := spaFS.Open(path); err != nil {
+			// File not found — let React Router handle it.
+			r2 := r.Clone(r.Context())
+			r2.URL.Path = "/"
+			fileServer.ServeHTTP(w, r2)
+			return
+		}
+		fileServer.ServeHTTP(w, r)
 	}
 }
 
@@ -194,9 +289,11 @@ type diagStatusResponse struct {
 	StartTime       time.Time `json:"start_time"`
 	RecoveredPanics int64     `json:"recovered_panics"`
 	Goroutines      int       `json:"goroutines"`
+	Version         string    `json:"version"`
+	SchemaVersion   int       `json:"schema_version"`
 }
 
-func makeGetDiagStatus(diagBuf *diag.RingBuffer) http.HandlerFunc {
+func makeGetDiagStatus(diagBuf *diag.RingBuffer, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := diagBuf.StartTime()
 		writeJSON(w, http.StatusOK, diagStatusResponse{
@@ -204,6 +301,8 @@ func makeGetDiagStatus(diagBuf *diag.RingBuffer) http.HandlerFunc {
 			StartTime:       start,
 			RecoveredPanics: safeguard.RecoveredCount(),
 			Goroutines:      runtime.NumGoroutine(),
+			Version:         license.PlatformVersion(),
+			SchemaVersion:   st.SchemaVersion(),
 		})
 	}
 }
@@ -260,8 +359,12 @@ func makeGetNetwork(eng *engine.Engine) http.HandlerFunc {
 	}
 }
 
-func makeAddNetwork(eng *engine.Engine, st *store.Store) http.HandlerFunc {
+func makeAddNetwork(eng *engine.Engine, st *store.Store, licState *license.LiveState) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !licState.Licensed() {
+			writeError(w, http.StatusForbidden, "runtime is not activated — enter an OTP code in Settings")
+			return
+		}
 		var body struct {
 			Name     string         `json:"name"`
 			Desc     string         `json:"desc"`
@@ -1226,5 +1329,162 @@ func toPointResponse(p *model.Point) pointResponse {
 		Status:     uint8(p.Current.Status),
 		Detail:     p.Current.Detail,
 		Timestamp:  p.Current.Timestamp,
+	}
+}
+
+// ---- Auth ----
+
+// cloudAuthBaseURL is the Stratum cloud API base for auth calls.
+// Injected at build time via build.ps1 — do not hardcode here.
+// See build.ps1 at repo root for usage.
+var cloudAuthBaseURL = "https://api.stratum.ecologik.io"
+
+// makeLogin authenticates one email and password against whichever authority
+// owns that address.
+//
+// A local account is tried first, and when one exists it is the whole answer —
+// success or failure, with no cloud call. Falling through to the cloud on a
+// failed local password would let one email resolve to two identities with two
+// different roles depending on which password was typed, and would leak
+// whether the local password differs from the cloud one.
+//
+// Every other address goes to the cloud, which checks the caller's grant on
+// this instance and embeds the role. When the cloud cannot be reached the error
+// says so plainly: on a building controller that is exactly the moment an
+// operator needs to be told a local account is the way in.
+//
+// POST /api/v1/auth/login  {"email":"...","password":"..."}
+// → {"token":"<signed-jwt>","source":"local"|"cloud"}
+func makeLogin(httpClient *http.Client, instanceID string, svc *localuser.Service, link *cloudlink.Status) http.HandlerFunc {
+	type req struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body req
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Email == "" {
+			writeError(w, http.StatusBadRequest, "email and password required")
+			return
+		}
+
+		if svc != nil && hasLocalAccount(svc, body.Email) {
+			token, expires, user, err := svc.Authenticate(body.Email, body.Password, clientAddr(r))
+			if err != nil {
+				status := http.StatusUnauthorized
+				if errors.Is(err, localuser.ErrLockedOut) {
+					status = http.StatusTooManyRequests
+				}
+				writeError(w, status, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"token":      token,
+				"expires_at": expires.Unix(),
+				"source":     auth.SourceLocal,
+				"role":       user.Role,
+			})
+			return
+		}
+
+		payload, _ := json.Marshal(map[string]string{
+			"email":       body.Email,
+			"password":    body.Password,
+			"scope":       "runtime",
+			"instance_id": instanceID,
+		})
+
+		resp, err := httpClient.Post(
+			cloudAuthBaseURL+"/v1/auth/login",
+			"application/json",
+			bytes.NewReader(payload),
+		)
+		if err != nil {
+			link.Failure(err.Error())
+			writeError(w, http.StatusBadGateway,
+				"the Stratum cloud is unreachable, so cloud sign-in is unavailable — use a local account if this supervisor has one")
+			return
+		}
+		defer resp.Body.Close()
+		respBody, _ := io.ReadAll(resp.Body)
+
+		if resp.StatusCode == http.StatusUnauthorized {
+			link.Success()
+			writeError(w, http.StatusUnauthorized, "invalid credentials")
+			return
+		}
+		if resp.StatusCode != http.StatusOK {
+			// This endpoint is unauthenticated, so the upstream status and body
+			// stay in the log rather than going back to the caller.
+			link.Failure(fmt.Sprintf("cloud returned %d", resp.StatusCode))
+			log.Printf("auth: cloud returned %d: %s", resp.StatusCode, string(respBody))
+			writeError(w, http.StatusBadGateway, "could not reach the Stratum cloud")
+			return
+		}
+		link.Success()
+
+		if svc != nil {
+			// The station keeps its own record of who signed in, so its audit
+			// trail covers cloud sessions too and not only local ones.
+			svc.RecordCloudLogin(body.Email, clientAddr(r))
+		}
+
+		// Forward the cloud response (it holds the signed JWT), tagging the
+		// source so the UI can show which authority let the caller in.
+		var cloudResp map[string]any
+		if err := json.Unmarshal(respBody, &cloudResp); err != nil {
+			log.Printf("auth: unreadable cloud response: %v", err)
+			writeError(w, http.StatusBadGateway, "could not reach the Stratum cloud")
+			return
+		}
+		cloudResp["source"] = auth.SourceCloud
+		writeJSON(w, http.StatusOK, cloudResp)
+	}
+}
+
+// hasLocalAccount reports whether email belongs to a local account. A store
+// error reads as "no", so a database problem falls through to the cloud rather
+// than blocking every sign-in.
+func hasLocalAccount(svc *localuser.Service, email string) bool {
+	users, err := svc.List()
+	if err != nil {
+		return false
+	}
+	want := localuser.NormaliseEmail(email)
+	for _, u := range users {
+		if u.Email == want {
+			return true
+		}
+	}
+	return false
+}
+
+// makeLogout is a no-op server-side: JWT auth is stateless.
+// The browser discards the token on receipt of 200.
+// POST /api/v1/auth/logout
+func makeLogout() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}
+}
+
+// makeMe returns the current user's identity from the JWT in context.
+// GET /api/v1/auth/me
+func makeMe() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		claims, ok := auth.ClaimsFromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"user_id":       claims.UserID(),
+			"email":         claims.Email,
+			"integrator_id": claims.IntegratorID,
+			"instance_id":   claims.InstanceID,
+			"role":          claims.Role,
+			// Which authority issued this session. The UI labels a local
+			// session with it and hides cloud-only actions from one.
+			"source": claims.Source,
+		})
 	}
 }

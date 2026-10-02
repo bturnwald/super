@@ -1,10 +1,20 @@
 const BASE = '/api/v1'
 
+function authHeaders(): Record<string, string> {
+  const token = localStorage.getItem('stratum:session')
+  return token ? { Authorization: `Bearer ${token}` } : {}
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(BASE + path, {
-    headers: { 'Content-Type': 'application/json', ...init?.headers },
+    headers: { 'Content-Type': 'application/json', ...authHeaders(), ...init?.headers },
     ...init,
   })
+  if (res.status === 401) {
+    localStorage.removeItem('stratum:session')
+    // Let React Query surface the error — AuthGate will redirect to login.
+    throw new Error('401 Unauthorized')
+  }
   if (!res.ok) {
     const body = await res.text()
     throw new Error(`API ${res.status}: ${body}`)

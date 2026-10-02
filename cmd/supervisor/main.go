@@ -1,16 +1,22 @@
 package main
 
 import (
+	"bas-supervisor/internal/access"
 	"bas-supervisor/internal/api"
 	"bas-supervisor/internal/bus"
+	"bas-supervisor/internal/cloudlink"
 	"bas-supervisor/internal/dataflow"
 	"bas-supervisor/internal/diag"
 	"bas-supervisor/internal/engine"
+	"bas-supervisor/internal/license"
+	"bas-supervisor/internal/localuser"
 	"bas-supervisor/internal/model"
 	"bas-supervisor/internal/safeguard"
 	"bas-supervisor/internal/store"
 	"bas-supervisor/internal/sysrestart"
+	"bas-supervisor/internal/tlscert"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -19,6 +25,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -27,11 +34,22 @@ import (
 
 var logger service.Logger
 
+// buildInfo is what `supervisor.exe -version` prints.
+type buildInfo struct {
+	Version       string `json:"version"`
+	SchemaVersion int    `json:"schema_version"`
+	CloudURL      string `json:"cloud_url"`
+	Go            string `json:"go"`
+	Platform      string `json:"platform"`
+}
+
 // program implements service.Interface.
 type program struct {
 	dataDir     string
+	configDir   string
 	addr        string
 	projectFile string
+	tls         bool
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -44,7 +62,7 @@ func (p *program) Start(s service.Service) error {
 	go func() {
 		defer close(p.done)
 		safeguard.Try("main.run", func() {
-			if err := run(ctx, p.dataDir, p.addr, p.projectFile); err != nil {
+			if err := run(ctx, p.dataDir, p.configDir, p.addr, p.projectFile, p.tls); err != nil {
 				log.Printf("supervisor error: %v", err)
 			}
 		})
@@ -66,22 +84,51 @@ func (p *program) Stop(_ service.Service) error {
 
 func main() {
 	dataDir := flag.String("data", defaultDataDir(), "data directory for databases and config")
+	configDir := flag.String("config", defaultConfigDir(), "config directory for license and instance files")
 	addr := flag.String("addr", ":8080", "API server listen address")
 	projectFile := flag.String("project", "", "path to project JSON file (for initial seeding)")
+	useTLS := flag.Bool("tls", true, "serve HTTPS using a self-signed certificate in the config dir")
 	svcAction := flag.String("service", "", "service control action: install, uninstall, start, stop, restart")
+	showVersion := flag.Bool("version", false, "print build information as JSON and exit")
 	flag.Parse()
+
+	// Answered before anything else starts, so it works on a machine where the
+	// service will not boot — which is exactly when someone needs to know what
+	// build they are looking at. build.ps1 also reads this to write the release
+	// manifest, so the published metadata and the binary can never disagree.
+	if *showVersion {
+		out, _ := json.MarshalIndent(buildInfo{
+			Version:       license.PlatformVersion(),
+			SchemaVersion: store.CurrentSchemaVersion(),
+			CloudURL:      license.CloudURL(),
+			Go:            runtime.Version(),
+			Platform:      runtime.GOOS + "/" + runtime.GOARCH,
+		}, "", "  ")
+		fmt.Println(string(out))
+		return
+	}
 
 	prg := &program{
 		dataDir:     *dataDir,
+		configDir:   *configDir,
 		addr:        *addr,
 		projectFile: *projectFile,
+		tls:         *useTLS,
+	}
+
+	// Every flag that affects the running service must be repeated here — the
+	// installed service is launched by the SCM with exactly these arguments, so
+	// anything omitted silently reverts to its default once installed.
+	svcArgs := []string{"-data", *dataDir, "-config", *configDir, "-addr", *addr}
+	if !*useTLS {
+		svcArgs = append(svcArgs, "-tls=false")
 	}
 
 	svcConfig := &service.Config{
 		Name:        sysrestart.ServiceName,
 		DisplayName: "BAS Supervisor",
 		Description: "Building Automation System supervisor runtime",
-		Arguments:   []string{"-data", *dataDir, "-addr", *addr},
+		Arguments:   svcArgs,
 		// Auto-restart on crash is on by default at install time. The actual
 		// enabled/disabled state is reconciled against the user's stored
 		// preference every time the service starts — see run() below — so a
@@ -119,16 +166,40 @@ func main() {
 	// Interactive mode.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *dataDir, *addr, *projectFile); err != nil {
+	if err := run(ctx, *dataDir, *configDir, *addr, *projectFile, *useTLS); err != nil {
 		log.Fatal(err)
 	}
 }
 
 // run is the core supervisor logic, shared between service and interactive modes.
-func run(ctx context.Context, dataDir, addr, projectFile string) error {
+func run(ctx context.Context, dataDir, configDir, addr, projectFile string, useTLS bool) error {
 	diagBuf := diag.NewRingBuffer(2000)
 	log.SetOutput(io.MultiWriter(os.Stderr, diagBuf))
 
+	// --- License gate ---
+	pub, err := license.LoadPublicKey()
+	if err != nil {
+		return fmt.Errorf("load license public key: %w", err)
+	}
+
+	instance, err := license.LoadOrCreateInstance(configDir)
+	if err != nil {
+		return fmt.Errorf("load instance config: %w", err)
+	}
+
+	result := license.ValidateLicense(configDir, pub, instance.InstanceID)
+	licState := license.NewLiveState(result)
+	if result.State == license.StateProvisioning {
+		log.Printf("===========================================================")
+		log.Printf("  STRATUM NOT ACTIVATED — network creation is locked")
+		log.Printf("  Instance ID: %s", instance.InstanceID)
+		log.Printf("  Enter an OTP code in the Settings page to activate")
+		log.Printf("===========================================================")
+	} else {
+		log.Printf("License valid — integrator: %s", result.Claims.IntegratorID)
+	}
+
+	// --- Licensed mode: start full engine ---
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return fmt.Errorf("create data dir: %w", err)
 	}
@@ -159,7 +230,70 @@ func run(ctx context.Context, dataDir, addr, projectFile string) error {
 
 	// Create server first so SetSlotPusher is registered before engine starts
 	// sheet executors — otherwise onWave is never wired up.
-	srv := api.NewServer(eng, b, st, diagBuf, addr)
+	// --- TLS ---
+	// Self-signed, generated on first boot. It encrypts the wire but does not
+	// prove identity, so browsers warn on first connect until an administrator
+	// installs the certificate. See docs/backlog.md for the cloud-issued
+	// certificate work that removes the warning.
+	var tlsCfg *tls.Config
+	if useTLS {
+		cert, err := tlscert.LoadOrCreate(configDir)
+		if err != nil {
+			return fmt.Errorf("load TLS certificate: %w", err)
+		}
+		tlsCfg = &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		}
+		log.Printf("TLS enabled — certificate SHA-256 %s", tlscert.Fingerprint(cert))
+	} else {
+		log.Printf("WARNING: TLS disabled — credentials and session tokens are sent in cleartext")
+	}
+
+	// Cached list of who may sign in here. Session tokens are verified offline,
+	// so this is what carries revocations — a removed user or a changed
+	// password — to the runtime before the token would expire on its own.
+	allowed := access.NewList()
+
+	// Whether the cloud is currently reachable. Both the heartbeat and the
+	// access sync report into it, and the health endpoint hands it to the UI so
+	// an operator on the offline path knows they are on it.
+	link := cloudlink.New()
+
+	// Local accounts: the second authority that can sign a session here, and
+	// the only one that works when the uplink is down. The signing key is
+	// per-instance and generated on first boot, so a token minted by this
+	// supervisor is meaningless to any other.
+	signer, err := localuser.LoadOrCreateSigner(configDir, instance.InstanceID)
+	if err != nil {
+		return fmt.Errorf("local session key: %w", err)
+	}
+	localUsers := localuser.New(st, signer)
+
+	srv := api.NewServer(api.Deps{
+		Engine:     eng,
+		Bus:        b,
+		Store:      st,
+		Diag:       diagBuf,
+		Addr:       addr,
+		License:    licState,
+		CloudKey:   pub,
+		ConfigDir:  configDir,
+		InstanceID: instance.InstanceID,
+		SPA:        spaFS(),
+		TLS:        tlsCfg,
+		Access:     allowed,
+		LocalUsers: localUsers,
+		CloudLink:  link,
+	})
+
+	// Heartbeat: keep the cloud instance record alive, report platform version,
+	// and hand up the local-account roster and sign-in audit trail.
+	go license.HeartbeatLoop(ctx, configDir, instance.InstanceID, licState, localReporter{localUsers}, link)
+
+	// Access sync: refresh the list above so revocations take effect here, and
+	// carry down this instance's local-accounts policy.
+	go license.AccessSyncLoop(ctx, configDir, instance.InstanceID, licState, allowed, localUsers.SetPolicy, link)
 
 	// History recorder: subscribe to all point updates.
 	go recordHistory(ctx, b, st)
@@ -180,6 +314,18 @@ func run(ctx context.Context, dataDir, addr, projectFile string) error {
 	log.Println("supervisor stopped")
 	return nil
 }
+
+// defaultConfigDir returns the platform config directory for license files.
+// Production: C:\ProgramData\ecoLogik\Stratum\config
+// Dev fallback: ./config
+func defaultConfigDir() string {
+	if dir := os.Getenv("ProgramData"); dir != "" {
+		return filepath.Join(dir, "ecoLogik", "Stratum", "config")
+	}
+	return "config"
+}
+
+// --- Helpers unchanged from original ---
 
 // loadFromStore loads config from the store. If the store is empty and a project
 // file is specified, it seeds from the JSON file and saves the config.

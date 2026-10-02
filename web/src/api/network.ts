@@ -137,6 +137,35 @@ export interface Project {
   point_count: number
 }
 
+// ---- License ----
+
+export interface LicenseStatus {
+  licensed: boolean
+  instance_id?: string
+  integrator_id?: string
+  provisioned_at?: string
+  reason?: string
+}
+
+export function useLicense() {
+  return useQuery({
+    queryKey: ['license'],
+    queryFn: () => api.get<LicenseStatus>('/license'),
+    staleTime: 10_000,
+  })
+}
+
+export function useActivate() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (body: { otp_code: string; nickname?: string; address?: string }) =>
+      api.post<{ licensed: boolean; instance_id: string; integrator_id: string }>('/activate', body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['license'] }),
+  })
+}
+
+// ---- Project ----
+
 export function useProject() {
   return useQuery({
     queryKey: ['project'],
